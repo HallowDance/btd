@@ -5,6 +5,7 @@ mod daemon;
 mod ipc;
 mod menu;
 mod notify;
+mod wake;
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};

@@ -21,11 +21,18 @@ use crate::{
     agent, audio,
     bluez::{self, Device},
     ipc::{self, BtdError, DeviceList, Done, Event},
+    wake::{self, Wake},
 };
 
 const TICK: Duration = Duration::from_secs(10);
 const BACKOFF_MIN: Duration = Duration::from_secs(15);
-const BACKOFF_MAX: Duration = Duration::from_secs(600);
+/// Polling cap for devices that give no sign when they come back; most are
+/// picked up sooner through [`wake`] events.
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Wait after a wake-up event before connecting, so a headset that is
+/// connecting itself can bring up audio without btd getting in the way.
+/// Device events this soon after an attempt are taken as caused by it.
+const SETTLE: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `btd pair` without a device waits for a new headset to show up.
@@ -167,9 +174,19 @@ pub async fn run() -> Result<()> {
     let server = Server::new(listener, BtdService(Btd(shared.clone())));
     info!("listening on {}", path.display());
 
+    let (wake_tx, wakes) = mpsc::channel(64);
+    tokio::spawn({
+        let bus = shared.bus.clone();
+        async move {
+            if let Err(e) = wake::watch(bus, wake_tx).await {
+                warn!("not watching for Bluetooth events: {e:#}");
+            }
+        }
+    });
+
     tokio::select! {
         r = server.run() => r.context("varlink server")?,
-        () = reconnect_loop(shared) => {}
+        () = reconnect_loop(shared, wakes) => {}
     }
     Ok(())
 }
@@ -186,10 +203,17 @@ fn last_device_file() -> PathBuf {
 /// Keep the last used audio device connected. Only that one device is
 /// reconnected, and only while no other audio device is connected, so
 /// headsets never fight over the default sink.
-async fn reconnect_loop(shared: Arc<Shared>) {
+///
+/// Failed attempts back off from `BACKOFF_MIN` to `BACKOFF_MAX`; a [`Wake`]
+/// event resets the backoff and brings the next attempt forward.
+async fn reconnect_loop(shared: Arc<Shared>, mut wakes: mpsc::Receiver<Wake>) {
     let mut next_try = Instant::now();
     let mut delay = BACKOFF_MIN;
+    // Device events before this were most likely caused by our own attempt.
+    let mut ignore_until = Instant::now();
     loop {
+        // Object path of the device to reconnect, if any.
+        let mut target = None;
         match bluez::devices(&shared.bus).await {
             Ok(devices) => {
                 let last = shared.last.lock().unwrap().clone();
@@ -204,26 +228,59 @@ async fn reconnect_loop(shared: Arc<Shared>) {
                     .as_ref()
                     .filter(|a| !shared.held.lock().unwrap().contains(*a))
                     .and_then(|a| devices.iter().find(|d| &d.address == a && d.paired))
-                    && Instant::now() >= next_try
                 {
-                    info!("reconnecting {} ({})", d.name, d.address);
-                    match tokio::time::timeout(
-                        CONNECT_TIMEOUT,
-                        bluez::connect(&shared.bus, &d.path),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => info!("reconnected {}", d.name),
-                        Ok(Err(e)) => info!("{} not reachable: {e:#}; retry in {delay:?}", d.name),
-                        Err(_) => info!("{} timed out; retry in {delay:?}", d.name),
+                    target = Some(d.path.clone());
+                    if Instant::now() >= next_try {
+                        info!("reconnecting {} ({})", d.name, d.address);
+                        match tokio::time::timeout(
+                            CONNECT_TIMEOUT,
+                            bluez::connect(&shared.bus, &d.path),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => info!("reconnected {}", d.name),
+                            Ok(Err(e)) => {
+                                info!("{} not reachable: {e:#}; retry in {delay:?}", d.name)
+                            }
+                            Err(_) => info!("{} timed out; retry in {delay:?}", d.name),
+                        }
+                        ignore_until = Instant::now() + SETTLE;
+                        next_try = Instant::now() + delay;
+                        delay = (delay * 2).min(BACKOFF_MAX);
                     }
-                    next_try = Instant::now() + delay;
-                    delay = (delay * 2).min(BACKOFF_MAX);
                 }
             }
             Err(e) => warn!("cannot list devices: {e:#}"),
         }
-        tokio::time::sleep(TICK).await;
+
+        // Look again at the next tick or try, or sooner when an event says
+        // so. Unrelated events (e.g. other devices during a scan) don't
+        // cut the wait short.
+        let wait = match target {
+            Some(_) => TICK.min(next_try.saturating_duration_since(Instant::now())),
+            None => TICK,
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => break,
+                Some(wake) = wakes.recv() => {
+                    let why = match wake {
+                        Wake::System(why) => why,
+                        Wake::Device { path, why, at }
+                            if target.as_ref() == Some(&path) && at >= ignore_until => why,
+                        Wake::Device { .. } => continue,
+                    };
+                    let soon = Instant::now() + SETTLE;
+                    if target.is_some() && next_try > soon {
+                        info!("{why}; reconnecting in {SETTLE:?}");
+                        next_try = soon;
+                        delay = BACKOFF_MIN;
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 

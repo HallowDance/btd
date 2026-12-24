@@ -328,6 +328,70 @@ where
     ReceiverStream::new(rx)
 }
 
+/// Run `work` in its own task and reply once with its result. zlink serves
+/// one plain call at a time, so a slow BlueZ call done inline would hold up
+/// every other client; streaming calls are the ones it serves meanwhile.
+fn deferred<T, Fut>(work: Fut) -> ReceiverStream<Result<Reply<T>, BtdError>>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let reply = work.await.map(|v| Reply::new(Some(v)));
+        let _ = tx.send(reply.map_err(BtdError::from)).await;
+    });
+    ReceiverStream::new(rx)
+}
+
+async fn connect(shared: Arc<Shared>, device: String) -> Result<Done> {
+    let d = bluez::find(&shared.devices().await?, &device)?;
+    shared.held.lock().unwrap().remove(&d.address);
+    info!("connecting {} on request", d.name);
+    tokio::time::timeout(CONNECT_TIMEOUT, bluez::connect(&shared.bus, &d.path))
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "connecting {} timed out after {}s; is it on and in range?",
+                d.name,
+                CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+        .with_context(|| format!("connecting {} failed", d.name))?;
+    Ok(Done { name: d.name })
+}
+
+/// Without a device, disconnects the only connected one.
+async fn disconnect(shared: Arc<Shared>, device: Option<String>) -> Result<Done> {
+    let all = shared.devices().await?;
+    let d = match device {
+        Some(device) => bluez::find(&all, &device)?,
+        None => bluez::only_connected(&all)?,
+    };
+    if !d.connected {
+        bail!("{} is not connected", d.name);
+    }
+    shared.held.lock().unwrap().insert(d.address.clone());
+    info!("disconnecting {} on request", d.name);
+    bluez::disconnect(&shared.bus, &d.path).await?;
+    Ok(Done { name: d.name })
+}
+
+async fn remove(shared: Arc<Shared>, device: String) -> Result<Done> {
+    let d = bluez::find(&shared.devices().await?, &device)?;
+    info!("removing {} on request", d.name);
+    let path = ObjectPath::try_from(d.path.as_str())?;
+    bluez::adapter(&shared.bus)
+        .await?
+        .remove_device(&path)
+        .await?;
+    shared.held.lock().unwrap().remove(&d.address);
+    if shared.last.lock().unwrap().as_deref() == Some(&d.address) {
+        shared.set_last(None);
+    }
+    Ok(Done { name: d.name })
+}
+
 async fn scan(shared: Arc<Shared>, progress: Progress, seconds: u32, all: bool) -> Result<String> {
     shared.seen.lock().unwrap().clear();
     shared.start_discovery().await?;
@@ -458,45 +522,38 @@ impl Btd {
         })
     }
 
-    async fn connect(&mut self, device: String) -> Result<Done, BtdError> {
-        let d = bluez::find(&self.0.devices().await?, &device)?;
-        self.0.held.lock().unwrap().remove(&d.address);
-        info!("connecting {} on request", d.name);
-        bluez::connect(&self.0.bus, &d.path).await?;
-        Ok(Done { name: d.name })
+    // Connect, Disconnect and Remove wait on BlueZ, so they run like the
+    // streaming calls (see [`deferred`]) but send a single reply.
+    #[zlink(more)]
+    async fn connect(
+        &mut self,
+        more: bool,
+        device: String,
+    ) -> impl Stream<Item = Result<Reply<Done>, BtdError>> {
+        let _ = more;
+        deferred(connect(self.0.clone(), device))
     }
 
     /// Without a device, disconnects the only connected one.
-    async fn disconnect(&mut self, device: Option<String>) -> Result<Done, BtdError> {
-        let all = self.0.devices().await?;
-        let d = match device {
-            Some(device) => bluez::find(&all, &device)?,
-            None => bluez::only_connected(&all)?,
-        };
-        if !d.connected {
-            return Err(anyhow!("{} is not connected", d.name).into());
-        }
-        self.0.held.lock().unwrap().insert(d.address.clone());
-        info!("disconnecting {} on request", d.name);
-        bluez::disconnect(&self.0.bus, &d.path).await?;
-        Ok(Done { name: d.name })
+    #[zlink(more)]
+    async fn disconnect(
+        &mut self,
+        more: bool,
+        device: Option<String>,
+    ) -> impl Stream<Item = Result<Reply<Done>, BtdError>> {
+        let _ = more;
+        deferred(disconnect(self.0.clone(), device))
     }
 
     /// Unpair a device and forget it.
-    async fn remove(&mut self, device: String) -> Result<Done, BtdError> {
-        let d = bluez::find(&self.0.devices().await?, &device)?;
-        info!("removing {} on request", d.name);
-        let path = ObjectPath::try_from(d.path.as_str()).map_err(anyhow::Error::from)?;
-        bluez::adapter(&self.0.bus)
-            .await?
-            .remove_device(&path)
-            .await
-            .map_err(anyhow::Error::from)?;
-        self.0.held.lock().unwrap().remove(&d.address);
-        if self.0.last.lock().unwrap().as_deref() == Some(&d.address) {
-            self.0.set_last(None);
-        }
-        Ok(Done { name: d.name })
+    #[zlink(more)]
+    async fn remove(
+        &mut self,
+        more: bool,
+        device: String,
+    ) -> impl Stream<Item = Result<Reply<Done>, BtdError>> {
+        let _ = more;
+        deferred(remove(self.0.clone(), device))
     }
 
     /// Discover devices for `seconds`, streaming each one as it is found.
@@ -524,5 +581,84 @@ impl Btd {
         let _ = more;
         let shared = self.0.clone();
         stream(move |p| pair(shared, p, device))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zlink::proxy;
+
+    use super::*;
+
+    #[derive(Service)]
+    #[zlink(vendor = "theorycorner", product = "btd-test", version = "0")]
+    struct TestService(Test);
+
+    /// `Slow` only returns once `gate` is notified.
+    struct Test {
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    #[interface("com.theorycorner.Btd")]
+    impl Test {
+        #[zlink(more)]
+        async fn slow(&mut self, more: bool) -> impl Stream<Item = Result<Reply<Done>, BtdError>> {
+            let _ = more;
+            let gate = self.gate.clone();
+            deferred(async move {
+                gate.notified().await;
+                Ok(Done {
+                    name: "slow".into(),
+                })
+            })
+        }
+
+        async fn fast(&mut self) -> Result<Done, BtdError> {
+            Ok(Done {
+                name: "fast".into(),
+            })
+        }
+    }
+
+    #[proxy("com.theorycorner.Btd")]
+    trait TestProxy {
+        async fn slow(&mut self) -> zlink::Result<Result<Done, BtdError>>;
+        async fn fast(&mut self) -> zlink::Result<Result<Done, BtdError>>;
+    }
+
+    /// A deferred call, made as a plain call like the CLI does, doesn't
+    /// hold up the calls of other clients.
+    #[tokio::test]
+    async fn deferred_call_does_not_block_others() {
+        let path = std::env::temp_dir().join(format!("btd-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let server = Server::new(
+            unix::bind(&path).unwrap(),
+            TestService(Test { gate: gate.clone() }),
+        );
+        // The server isn't `Send`, so it runs next to the clients.
+        let clients = async {
+            let mut a = unix::connect(&path).await.unwrap();
+            let slow = tokio::spawn(async move { a.slow().await.unwrap().unwrap().name });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let mut b = unix::connect(&path).await.unwrap();
+            let fast = tokio::time::timeout(Duration::from_secs(2), b.fast())
+                .await
+                .expect("fast call blocked by the slow one");
+            assert_eq!(fast.unwrap().unwrap().name, "fast");
+            assert!(!slow.is_finished());
+
+            gate.notify_one();
+            assert_eq!(slow.await.unwrap(), "slow");
+            // The connection takes plain calls again after the deferred reply.
+            assert_eq!(b.fast().await.unwrap().unwrap().name, "fast");
+        };
+        tokio::select! {
+            r = server.run() => panic!("server stopped: {:?}", r.err()),
+            () = clients => (),
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

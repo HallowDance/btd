@@ -2,7 +2,7 @@
 //! service.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -45,9 +45,8 @@ pub struct Shared {
     held: Mutex<HashSet<String>>,
     /// Address of the last connected audio device.
     last: Mutex<Option<String>>,
-    /// Unpaired devices in the order the current scan first saw them, so
-    /// their numbers don't shift while the scan finds more.
-    seen: Mutex<Vec<String>>,
+    /// Device numbers handed out so far.
+    numbers: Mutex<Numbers>,
     /// Number of scans/pairings currently needing discovery.
     discovery_users: tokio::sync::Mutex<usize>,
     /// Devices `btd pair` is pairing right now; the agent accepts pairing
@@ -61,23 +60,17 @@ impl Shared {
         self.pair_windows.open(path, Instant::now())
     }
 
-    /// All devices, numbered: paired ones first by name, then unpaired ones
-    /// in the order the last scan saw them.
+    /// All devices, numbered (see [`Numbers`]): paired ones first.
     async fn devices(&self) -> Result<Vec<Device>> {
         let mut all = bluez::devices(&self.bus).await?;
-        let seen = self.seen.lock().unwrap().clone();
-        number_devices(&mut all, &seen);
+        self.numbers.lock().unwrap().assign(&mut all);
         Ok(all)
     }
 
-    /// Remember unpaired devices a scan sees right now (those with RSSI).
-    fn note_seen(&self, devices: &[Device]) {
-        let mut seen = self.seen.lock().unwrap();
-        for d in devices.iter().filter(|d| !d.paired && d.rssi.is_some()) {
-            if !seen.contains(&d.address) {
-                seen.push(d.address.clone());
-            }
-        }
+    /// Find a device by address, number or name; see [`Numbers::find`].
+    async fn find(&self, query: &str) -> Result<Device> {
+        let all = self.devices().await?;
+        self.numbers.lock().unwrap().find(&all, query)
     }
 
     async fn start_discovery(&self) -> Result<()> {
@@ -199,7 +192,7 @@ pub async fn run() -> Result<()> {
         bus,
         held: Mutex::new(held),
         last: Mutex::new(last),
-        seen: Mutex::default(),
+        numbers: Mutex::default(),
         discovery_users: tokio::sync::Mutex::new(0),
         pair_windows: PairWindows::default(),
     });
@@ -245,21 +238,48 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-/// Sort and number `devices`: paired ones first, then unpaired ones in `seen`
-/// order. Unnamed devices go last within each group so the named ones get the
-/// low numbers; ties go by name.
-fn number_devices(devices: &mut [Device], seen: &[String]) {
-    devices.sort_by_cached_key(|d| {
-        let pos = seen.iter().position(|a| a == &d.address);
-        (
-            !d.paired,
-            !d.named,
-            pos.unwrap_or(usize::MAX),
-            d.name.to_lowercase(),
-        )
-    });
-    for (i, d) in devices.iter_mut().enumerate() {
-        d.number = i as u32 + 1;
+/// Device numbers for `btd list`, `btd scan` and the commands that take one.
+/// A number stays with its address for the daemon's lifetime and is never
+/// given to another device, so a number shown earlier can't point at a
+/// different device after BlueZ drops one or another scan runs.
+#[derive(Default)]
+struct Numbers {
+    by_address: HashMap<String, u32>,
+}
+
+impl Numbers {
+    /// Number `devices` and sort them: paired ones first, unnamed ones last
+    /// within each group, then by number. Devices seen for the first time
+    /// get the next numbers in that order, by name, so at startup the paired
+    /// ones get the low numbers and a scan numbers devices as it finds them.
+    fn assign(&mut self, devices: &mut [Device]) {
+        let known = &self.by_address;
+        devices.sort_by_cached_key(|d| {
+            (
+                !d.paired,
+                !d.named,
+                known.get(&d.address).copied().unwrap_or(u32::MAX),
+                d.name.to_lowercase(),
+            )
+        });
+        for d in devices.iter_mut() {
+            let next = self.by_address.len() as u32 + 1;
+            d.number = *self.by_address.entry(d.address.clone()).or_insert(next);
+        }
+        devices.sort_by_key(|d| (!d.paired, !d.named, d.number));
+    }
+
+    /// Like [`bluez::find`], but a number whose device BlueZ no longer knows
+    /// fails as gone instead of as unknown. `devices` must come from
+    /// [`Numbers::assign`].
+    fn find(&self, devices: &[Device], query: &str) -> Result<Device> {
+        if let Ok(n) = query.parse::<u32>()
+            && !devices.iter().any(|d| d.number == n)
+            && let Some((address, _)) = self.by_address.iter().find(|(_, m)| **m == n)
+        {
+            bail!("device {n} ({address}) is gone; run `btd scan` again");
+        }
+        bluez::find(devices, query)
     }
 }
 
@@ -471,7 +491,7 @@ where
 }
 
 async fn connect(shared: Arc<Shared>, device: String) -> Result<Done> {
-    let d = bluez::find(&shared.devices().await?, &device)?;
+    let d = shared.find(&device).await?;
     shared.release(&d.address);
     info!("connecting {} on request", d.name);
     tokio::time::timeout(CONNECT_TIMEOUT, bluez::connect(&shared.bus, &d.path))
@@ -489,10 +509,9 @@ async fn connect(shared: Arc<Shared>, device: String) -> Result<Done> {
 
 /// Without a device, disconnects the only connected one.
 async fn disconnect(shared: Arc<Shared>, device: Option<String>) -> Result<Done> {
-    let all = shared.devices().await?;
     let d = match device {
-        Some(device) => bluez::find(&all, &device)?,
-        None => bluez::only_connected(&all)?,
+        Some(device) => shared.find(&device).await?,
+        None => bluez::only_connected(&shared.devices().await?)?,
     };
     if !d.connected {
         bail!("{} is not connected", d.name);
@@ -504,7 +523,7 @@ async fn disconnect(shared: Arc<Shared>, device: Option<String>) -> Result<Done>
 }
 
 async fn remove(shared: Arc<Shared>, device: String) -> Result<Done> {
-    let d = bluez::find(&shared.devices().await?, &device)?;
+    let d = shared.find(&device).await?;
     info!("removing {} on request", d.name);
     let path = ObjectPath::try_from(d.path.as_str())?;
     bluez::adapter(&shared.bus)
@@ -519,13 +538,11 @@ async fn remove(shared: Arc<Shared>, device: String) -> Result<Done> {
 }
 
 async fn scan(shared: Arc<Shared>, progress: Progress, seconds: u32, all: bool) -> Result<String> {
-    shared.seen.lock().unwrap().clear();
     shared.start_discovery().await?;
     let deadline = Instant::now() + Duration::from_secs(seconds.into());
     let mut shown = HashSet::new();
     let result: Result<()> = async {
         while Instant::now() < deadline {
-            shared.note_seen(&bluez::devices(&shared.bus).await?);
             for d in shared.devices().await? {
                 // Like Android: devices without a name are hidden unless asked for.
                 if d.rssi.is_some()
@@ -556,8 +573,6 @@ async fn find_new_headset(shared: &Shared, progress: &Progress) -> Result<Device
     let deadline = Instant::now() + PAIR_SEARCH;
     let result = async {
         loop {
-            let all = bluez::devices(&shared.bus).await?;
-            shared.note_seen(&all);
             let new: Vec<_> = shared
                 .devices()
                 .await?
@@ -595,7 +610,7 @@ async fn find_new_headset(shared: &Shared, progress: &Progress) -> Result<Device
 
 async fn pair(shared: Arc<Shared>, progress: Progress, device: Option<String>) -> Result<String> {
     let d = match device {
-        Some(q) => bluez::find(&shared.devices().await?, &q)?,
+        Some(q) => shared.find(&q).await?,
         None => find_new_headset(&shared, &progress).await?,
     };
     let proxy = bluez::device_proxy(&shared.bus, &d.path).await?;
@@ -853,45 +868,109 @@ mod tests {
             .collect()
     }
 
+    fn numbered(numbers: &mut Numbers, mut all: Vec<Device>) -> Vec<Device> {
+        numbers.assign(&mut all);
+        all
+    }
+
     #[test]
     fn numbering_puts_paired_first_by_name() {
-        let mut all = vec![
+        let all = vec![
             dev("U1", "Speaker", false, true),
             dev("P2", "zeta", true, true),
             dev("P1", "Alpha", true, true),
         ];
-        number_devices(&mut all, &[]);
+        let all = numbered(&mut Numbers::default(), all);
         assert_eq!(order(&all), [(1, "P1"), (2, "P2"), (3, "U1")]);
     }
 
     #[test]
-    fn numbering_keeps_unpaired_in_seen_order() {
-        let mut all = vec![
-            dev("A", "Aardvark", false, true),
-            dev("B", "Bee", false, true),
-            dev("C", "Cat", false, true),
-            dev("P", "Paired", true, true),
-        ];
-        let seen = ["C".to_owned(), "A".to_owned()];
-        number_devices(&mut all, &seen);
-        // Not seen by this scan: after the seen ones.
-        assert_eq!(order(&all), [(1, "P"), (2, "C"), (3, "A"), (4, "B")]);
-    }
-
-    #[test]
     fn numbering_puts_unnamed_last_in_each_group() {
-        let mut all = vec![
+        let all = vec![
             dev("U-anon", "(no name)", false, false),
             dev("U-named", "Headset", false, true),
             dev("P-anon", "(no name)", true, false),
             dev("P-named", "Mouse", true, true),
         ];
-        let seen = ["U-anon".to_owned(), "U-named".to_owned()];
-        number_devices(&mut all, &seen);
+        let all = numbered(&mut Numbers::default(), all);
         assert_eq!(
             order(&all),
             [(1, "P-named"), (2, "P-anon"), (3, "U-named"), (4, "U-anon")]
         );
+    }
+
+    #[test]
+    fn numbers_stay_when_devices_come_and_go() {
+        let mut numbers = Numbers::default();
+        let first = numbered(
+            &mut numbers,
+            vec![
+                dev("P", "Paired", true, true),
+                dev("A", "Aardvark", false, true),
+            ],
+        );
+        assert_eq!(order(&first), [(1, "P"), (2, "A")]);
+
+        // A later scan finds more; the earlier numbers don't move.
+        let more = numbered(
+            &mut numbers,
+            vec![
+                dev("C", "Cat", false, true),
+                dev("A", "Aardvark", false, true),
+                dev("B", "Bee", false, true),
+                dev("P", "Paired", true, true),
+            ],
+        );
+        assert_eq!(order(&more), [(1, "P"), (2, "A"), (3, "B"), (4, "C")]);
+
+        // BlueZ drops A and B; C keeps its number and theirs aren't reused.
+        let later = numbered(
+            &mut numbers,
+            vec![
+                dev("C", "Cat", false, true),
+                dev("D", "Dog", false, true),
+                dev("P", "Paired", true, true),
+            ],
+        );
+        assert_eq!(order(&later), [(1, "P"), (4, "C"), (5, "D")]);
+
+        // A comes back under its old number.
+        let back = numbered(&mut numbers, vec![dev("A", "Aardvark", false, true)]);
+        assert_eq!(order(&back), [(2, "A")]);
+    }
+
+    #[test]
+    fn pairing_keeps_the_number() {
+        let mut numbers = Numbers::default();
+        numbered(
+            &mut numbers,
+            vec![dev("P", "Paired", true, true), dev("U", "New", false, true)],
+        );
+        let all = numbered(
+            &mut numbers,
+            vec![dev("U", "New", true, true), dev("P", "Paired", true, true)],
+        );
+        assert_eq!(order(&all), [(1, "P"), (2, "U")]);
+    }
+
+    #[test]
+    fn find_by_number_of_a_gone_device_fails() {
+        let mut numbers = Numbers::default();
+        numbered(
+            &mut numbers,
+            vec![
+                dev("AA:00", "Headset", false, true),
+                dev("BB:00", "Speaker", false, true),
+            ],
+        );
+        // BlueZ dropped the headset; 1 must not match the speaker.
+        let all = numbered(&mut numbers, vec![dev("BB:00", "Speaker", false, true)]);
+        let err = numbers.find(&all, "1").unwrap_err().to_string();
+        assert!(err.contains("device 1 (AA:00) is gone"), "{err}");
+        assert_eq!(numbers.find(&all, "2").unwrap().address, "BB:00");
+        let err = numbers.find(&all, "3").unwrap_err().to_string();
+        assert!(err.contains("no device number 3"), "{err}");
+        assert_eq!(numbers.find(&all, "speaker").unwrap().address, "BB:00");
     }
 
     /// A live socket is left alone; a dead one (from a crash) is cleared.

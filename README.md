@@ -174,6 +174,11 @@ default pairing agent and accepts requests only from the device a running
 only picks headsets and headphones, so always-visible speakers and TV boxes
 nearby don't get in the way.
 
+A device keeps its number until the daemon restarts, and numbers are never
+reused. When BlueZ forgets a device (unpaired ones about 30 s after a scan
+stops seeing them), its number fails with "device 9 … is gone" instead of
+picking another device. The address works too: `btd pair AA:BB:CC:DD:EE:FF`.
+
 Like Android, `btd scan` and `btd list` hide devices that don't broadcast a
 name (mostly phones, watches and trackers with rotating addresses). `--all`
 shows them as `(no name)`.

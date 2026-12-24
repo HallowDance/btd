@@ -32,7 +32,7 @@ struct Cli {
 enum Command {
     /// Run the background daemon (reconnects, audio switching, pairing).
     Daemon,
-    /// List known devices: paired first, then ones seen by the last scan.
+    /// List known devices, paired ones first.
     List {
         /// Also show devices that don't broadcast a name.
         #[arg(short, long)]

@@ -41,7 +41,7 @@ const PAIR_SEARCH: Duration = Duration::from_secs(30);
 pub struct Shared {
     bus: Connection,
     /// Devices the user disconnected on purpose; not auto-reconnected until
-    /// the user connects them again.
+    /// the user connects them again. Kept in [`HELD_FILE`] across restarts.
     held: Mutex<HashSet<String>>,
     /// Address of the last connected audio device.
     last: Mutex<Option<String>>,
@@ -109,13 +109,24 @@ impl Shared {
     }
 
     fn set_last(&self, address: Option<&str>) {
-        if let Some(file) = last_device_file() {
-            let _ = std::fs::create_dir_all(file.parent().unwrap());
-            if let Err(e) = std::fs::write(&file, address.unwrap_or_default()) {
-                warn!("cannot save {}: {e}", file.display());
-            }
-        }
+        save_state(LAST_FILE, address.unwrap_or_default());
         *self.last.lock().unwrap() = address.map(str::to_owned);
+    }
+
+    /// Stop auto-reconnecting `address` until [`Self::release`].
+    fn hold(&self, address: &str) {
+        let mut held = self.held.lock().unwrap();
+        if held.insert(address.to_owned()) {
+            save_state(HELD_FILE, &held_contents(&held));
+        }
+    }
+
+    /// Let `address` be auto-reconnected again.
+    fn release(&self, address: &str) {
+        let mut held = self.held.lock().unwrap();
+        if held.remove(address) {
+            save_state(HELD_FILE, &held_contents(&held));
+        }
     }
 }
 
@@ -169,17 +180,24 @@ pub async fn run() -> Result<()> {
     // Before anything else, so a second daemon leaves the first one alone.
     let path = ipc::socket_path()?;
     claim_socket(&path)?;
-    if last_device_file().is_none() {
-        warn!("neither XDG_STATE_HOME nor HOME is set; the last device won't be remembered");
+    if state_dir().is_none() {
+        warn!(
+            "neither XDG_STATE_HOME nor HOME is set; the last device and held devices won't be remembered"
+        );
     }
     let bus = Connection::system().await.context("system D-Bus")?;
-    let last = last_device_file()
-        .and_then(|file| std::fs::read_to_string(file).ok())
+    let last = load_state(LAST_FILE)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let held = load_state(HELD_FILE)
+        .map(|s| parse_held(&s))
+        .unwrap_or_default();
+    if !held.is_empty() {
+        info!("not reconnecting until connected again: {held:?}");
+    }
     let shared = Arc::new(Shared {
         bus,
-        held: Mutex::default(),
+        held: Mutex::new(held),
         last: Mutex::new(last),
         seen: Mutex::default(),
         discovery_users: tokio::sync::Mutex::new(0),
@@ -259,10 +277,15 @@ fn claim_socket(path: &Path) -> Result<()> {
     }
 }
 
-/// Where the last connected audio device's address is kept across restarts.
-/// `None` without a state or home directory: a shared place like `/tmp`
-/// would let other users pick the device that gets reconnected.
-fn last_device_file() -> Option<PathBuf> {
+/// State file with the last connected audio device's address.
+const LAST_FILE: &str = "last-audio-device";
+/// State file with the held devices' addresses, one per line.
+const HELD_FILE: &str = "held";
+
+/// Where the daemon keeps state across restarts. `None` without a state or
+/// home directory: a shared place like `/tmp` would let other users pick
+/// the device that gets reconnected.
+fn state_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
@@ -271,7 +294,36 @@ fn last_device_file() -> Option<PathBuf> {
                 .filter(|h| !h.is_empty())
                 .map(|h| PathBuf::from(h).join(".local/state"))
         })?;
-    Some(base.join("btd/last-audio-device"))
+    Some(base.join("btd"))
+}
+
+fn load_state(name: &str) -> Option<String> {
+    std::fs::read_to_string(state_dir()?.join(name)).ok()
+}
+
+fn save_state(name: &str, contents: &str) {
+    let Some(dir) = state_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(name);
+    if let Err(e) = std::fs::write(&file, contents) {
+        warn!("cannot save {}: {e}", file.display());
+    }
+}
+
+fn parse_held(contents: &str) -> HashSet<String> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Sorted, so the file doesn't churn between writes.
+fn held_contents(held: &HashSet<String>) -> String {
+    let mut addresses: Vec<_> = held.iter().map(String::as_str).collect();
+    addresses.sort_unstable();
+    addresses.iter().map(|a| format!("{a}\n")).collect()
 }
 
 /// Keep the last used audio device connected. Only that one device is
@@ -420,7 +472,7 @@ where
 
 async fn connect(shared: Arc<Shared>, device: String) -> Result<Done> {
     let d = bluez::find(&shared.devices().await?, &device)?;
-    shared.held.lock().unwrap().remove(&d.address);
+    shared.release(&d.address);
     info!("connecting {} on request", d.name);
     tokio::time::timeout(CONNECT_TIMEOUT, bluez::connect(&shared.bus, &d.path))
         .await
@@ -445,7 +497,7 @@ async fn disconnect(shared: Arc<Shared>, device: Option<String>) -> Result<Done>
     if !d.connected {
         bail!("{} is not connected", d.name);
     }
-    shared.held.lock().unwrap().insert(d.address.clone());
+    shared.hold(&d.address);
     info!("disconnecting {} on request", d.name);
     bluez::disconnect(&shared.bus, &d.path).await?;
     Ok(Done { name: d.name })
@@ -459,7 +511,7 @@ async fn remove(shared: Arc<Shared>, device: String) -> Result<Done> {
         .await?
         .remove_device(&path)
         .await?;
-    shared.held.lock().unwrap().remove(&d.address);
+    shared.release(&d.address);
     if shared.last.lock().unwrap().as_deref() == Some(&d.address) {
         shared.set_last(None);
     }
@@ -572,7 +624,7 @@ async fn pair(shared: Arc<Shared>, progress: Progress, device: Option<String>) -
         .set_trusted(true)
         .await
         .context("cannot trust device")?;
-    shared.held.lock().unwrap().remove(&d.address);
+    shared.release(&d.address);
 
     if !d.connected {
         progress.status("connecting…").await;
@@ -857,5 +909,17 @@ mod tests {
         drop(listener);
         claim_socket(&path).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn held_file_round_trips() {
+        let held: HashSet<String> = ["B0:00:00:00:00:02", "A0:00:00:00:00:01"]
+            .map(String::from)
+            .into();
+        let contents = held_contents(&held);
+        assert_eq!(contents, "A0:00:00:00:00:01\nB0:00:00:00:00:02\n");
+        assert_eq!(parse_held(&contents), held);
+        assert!(parse_held(&held_contents(&HashSet::new())).is_empty());
+        assert_eq!(parse_held(" A0:00:00:00:00:01 \r\n\n").len(), 1);
     }
 }

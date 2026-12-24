@@ -179,7 +179,9 @@ shows them as `(no name)`.
 The daemon remembers the last connected audio device in
 `~/.local/state/btd/last-audio-device` and reconnects it when it drops, with
 backoff from 15 s up to 10 min. It only does this while no other audio device
-is connected.
+is connected. Devices you `btd disconnect` are listed in
+`~/.local/state/btd/held` and stay disconnected across daemon restarts until
+you `btd connect` (or pair or remove) them.
 
 ### rofi menu
 

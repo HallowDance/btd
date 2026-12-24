@@ -1,5 +1,5 @@
-//! BlueZ pairing agent. Just Works only, and only while `btd pair` has a
-//! pairing window open.
+//! BlueZ pairing agent. Just Works only, and only for a device `btd pair` is
+//! pairing right now.
 
 use std::{sync::Arc, time::Duration};
 
@@ -22,13 +22,13 @@ struct Agent(Arc<Shared>);
 
 impl Agent {
     fn allow(&self, device: &OwnedObjectPath, what: &str) -> Result<(), AgentError> {
-        if self.0.pair_window_open() {
+        if self.0.pair_window_open(device.as_str()) {
             info!("agent: accepting {what} for {device}");
             Ok(())
         } else {
-            info!("agent: rejecting {what} for {device}: no pairing window");
+            warn!("agent: rejecting {what} for {device}: not being paired by `btd pair`");
             Err(AgentError::Rejected(
-                "no pairing window open; run `btd pair`".into(),
+                "no pairing window open for this device; run `btd pair`".into(),
             ))
         }
     }

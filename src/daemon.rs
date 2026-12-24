@@ -50,16 +50,15 @@ pub struct Shared {
     seen: Mutex<Vec<String>>,
     /// Number of scans/pairings currently needing discovery.
     discovery_users: tokio::sync::Mutex<usize>,
-    /// While set and in the future, the agent accepts pairing requests.
-    pair_window: Mutex<Option<Instant>>,
+    /// Devices `btd pair` is pairing right now; the agent accepts pairing
+    /// requests only from these.
+    pair_windows: PairWindows,
 }
 
 impl Shared {
-    pub fn pair_window_open(&self) -> bool {
-        self.pair_window
-            .lock()
-            .unwrap()
-            .is_some_and(|until| Instant::now() < until)
+    /// Whether a running `btd pair` is pairing the device at `path`.
+    pub fn pair_window_open(&self, path: &str) -> bool {
+        self.pair_windows.open(path, Instant::now())
     }
 
     /// All devices, numbered: paired ones first by name, then unpaired ones
@@ -132,6 +131,52 @@ impl Shared {
     }
 }
 
+/// Pairing windows of the `btd pair` calls currently running, each for one
+/// device, so overlapping calls don't close each other's window.
+#[derive(Default)]
+struct PairWindows {
+    next: Mutex<u64>,
+    open: Mutex<Vec<(u64, String, Instant)>>,
+}
+
+impl PairWindows {
+    /// Accept pairing from the device at `path` until `until` or until the
+    /// returned guard is dropped, whichever comes first.
+    fn open_for(&self, path: &str, until: Instant) -> PairWindow<'_> {
+        let id = {
+            let mut next = self.next.lock().unwrap();
+            *next += 1;
+            *next
+        };
+        self.open.lock().unwrap().push((id, path.to_owned(), until));
+        PairWindow { windows: self, id }
+    }
+
+    fn open(&self, path: &str, now: Instant) -> bool {
+        self.open
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, p, until)| p == path && now < *until)
+    }
+}
+
+/// Closes its pairing window when dropped, also if `btd pair` is cancelled.
+struct PairWindow<'a> {
+    windows: &'a PairWindows,
+    id: u64,
+}
+
+impl Drop for PairWindow<'_> {
+    fn drop(&mut self) {
+        self.windows
+            .open
+            .lock()
+            .unwrap()
+            .retain(|(id, _, _)| *id != self.id);
+    }
+}
+
 pub async fn run() -> Result<()> {
     let bus = Connection::system().await.context("system D-Bus")?;
     let last = std::fs::read_to_string(last_device_file())
@@ -144,7 +189,7 @@ pub async fn run() -> Result<()> {
         last: Mutex::new(last),
         seen: Mutex::default(),
         discovery_users: tokio::sync::Mutex::new(0),
-        pair_window: Mutex::default(),
+        pair_windows: PairWindows::default(),
     });
 
     tokio::spawn({
@@ -418,9 +463,11 @@ async fn pair(shared: Arc<Shared>, progress: Progress, device: Option<String>) -
         progress
             .status(format!("pairing {} ({})…", d.name, d.address))
             .await;
-        *shared.pair_window.lock().unwrap() = Some(Instant::now() + PAIR_TIMEOUT);
+        let window = shared
+            .pair_windows
+            .open_for(&d.path, Instant::now() + PAIR_TIMEOUT);
         let result = tokio::time::timeout(PAIR_TIMEOUT, proxy.pair()).await;
-        *shared.pair_window.lock().unwrap() = None;
+        drop(window);
         match result {
             Ok(r) => r.with_context(|| format!("pairing {} failed", d.name))?,
             Err(_) => bail!("pairing {} timed out", d.name),
@@ -524,5 +571,49 @@ impl Btd {
         let _ = more;
         let shared = self.0.clone();
         stream(move |p| pair(shared, p, device))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const X: &str = "/org/bluez/hci0/dev_B8_20_8E_B8_F4_54";
+    const Y: &str = "/org/bluez/hci0/dev_00_11_22_33_44_55";
+
+    #[test]
+    fn window_accepts_only_the_device_being_paired() {
+        let windows = PairWindows::default();
+        let now = Instant::now();
+        assert!(!windows.open(X, now));
+        let window = windows.open_for(X, now + PAIR_TIMEOUT);
+        assert!(windows.open(X, now));
+        assert!(!windows.open(Y, now));
+        drop(window);
+        assert!(!windows.open(X, now));
+    }
+
+    #[test]
+    fn window_closes_at_its_deadline() {
+        let windows = PairWindows::default();
+        let now = Instant::now();
+        let _window = windows.open_for(X, now + PAIR_TIMEOUT);
+        assert!(!windows.open(X, now + PAIR_TIMEOUT));
+    }
+
+    #[test]
+    fn overlapping_windows_are_independent() {
+        let windows = PairWindows::default();
+        let now = Instant::now();
+        let x = windows.open_for(X, now + PAIR_TIMEOUT);
+        let y = windows.open_for(Y, now + PAIR_TIMEOUT);
+        let x_again = windows.open_for(X, now + PAIR_TIMEOUT);
+        drop(y);
+        assert!(windows.open(X, now));
+        assert!(!windows.open(Y, now));
+        drop(x);
+        assert!(windows.open(X, now));
+        drop(x_again);
+        assert!(!windows.open(X, now));
     }
 }

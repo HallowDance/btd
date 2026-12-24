@@ -167,8 +167,8 @@ journalctl --user -u btd -f
 ```
 
 Pairing is Just Works only (no PIN or passkey). The daemon is BlueZ's
-default pairing agent and accepts requests only while `btd pair` is running,
-so nothing can pair with this computer otherwise. `btd pair` without a device
+default pairing agent and accepts requests only from the device a running
+`btd pair` is pairing, so nothing else can pair with this computer. `btd pair` without a device
 only picks headsets and headphones, so always-visible speakers and TV boxes
 nearby don't get in the way.
 

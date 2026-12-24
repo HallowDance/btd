@@ -2,15 +2,22 @@
 
 use std::path::PathBuf;
 
+use anyhow::{Result, bail};
+
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use zlink::{ReplyError, introspect, proxy};
 
 use crate::bluez::Device;
 
-pub fn socket_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
-    PathBuf::from(dir).join("btd.sock")
+/// The socket lives in `$XDG_RUNTIME_DIR`, which only this user can enter.
+/// There is no fallback: in a shared place like `/tmp` other local users
+/// could pair or remove devices.
+pub fn socket_path() -> Result<PathBuf> {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir).join("btd.sock")),
+        _ => bail!("XDG_RUNTIME_DIR is not set; cannot find the btd socket"),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, introspect::Type)]

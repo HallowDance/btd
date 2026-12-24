@@ -4,7 +4,7 @@
 use std::{
     collections::HashSet,
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -122,10 +122,11 @@ impl Shared {
     }
 
     fn set_last(&self, address: Option<&str>) {
-        let file = last_device_file();
-        let _ = std::fs::create_dir_all(file.parent().unwrap());
-        if let Err(e) = std::fs::write(&file, address.unwrap_or_default()) {
-            warn!("cannot save {}: {e}", file.display());
+        if let Some(file) = last_device_file() {
+            let _ = std::fs::create_dir_all(file.parent().unwrap());
+            if let Err(e) = std::fs::write(&file, address.unwrap_or_default()) {
+                warn!("cannot save {}: {e}", file.display());
+            }
         }
         *self.last.lock().unwrap() = address.map(str::to_owned);
     }
@@ -178,9 +179,15 @@ impl Drop for PairWindow<'_> {
 }
 
 pub async fn run() -> Result<()> {
+    // Before anything else, so a second daemon leaves the first one alone.
+    let path = ipc::socket_path()?;
+    claim_socket(&path)?;
+    if last_device_file().is_none() {
+        warn!("neither XDG_STATE_HOME nor HOME is set; the last device won't be remembered");
+    }
     let bus = Connection::system().await.context("system D-Bus")?;
-    let last = std::fs::read_to_string(last_device_file())
-        .ok()
+    let last = last_device_file()
+        .and_then(|file| std::fs::read_to_string(file).ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let shared = Arc::new(Shared {
@@ -192,14 +199,9 @@ pub async fn run() -> Result<()> {
         pair_windows: PairWindows::default(),
     });
 
-    tokio::spawn({
-        let (bus, shared) = (shared.bus.clone(), shared.clone());
-        async move {
-            if let Err(e) = agent::serve(bus, shared).await {
-                warn!("pairing agent stopped: {e:#}");
-            }
-        }
-    });
+    // Without the agent pairing can't work, so its end is the daemon's end
+    // and systemd restarts both.
+    let agent = tokio::spawn(agent::serve(shared.bus.clone(), shared.clone()));
 
     // PipeWire restarts (e.g. on updates) end the connection; reconnect.
     std::thread::Builder::new()
@@ -213,8 +215,6 @@ pub async fn run() -> Result<()> {
             }
         })?;
 
-    let path = ipc::socket_path();
-    let _ = std::fs::remove_file(&path);
     let listener = unix::bind(&path)?;
     let server = Server::new(listener, BtdService(Btd(shared.clone())));
     info!("listening on {}", path.display());
@@ -232,17 +232,41 @@ pub async fn run() -> Result<()> {
     tokio::select! {
         r = server.run() => r.context("varlink server")?,
         () = reconnect_loop(shared, wakes) => {}
+        r = agent => match r.context("pairing agent")? {
+            Ok(()) => bail!("pairing agent stopped"),
+            Err(e) => return Err(e.context("pairing agent stopped")),
+        },
     }
     Ok(())
 }
 
+/// Clear the way for binding `path`, unless a daemon is listening there.
+/// Only a socket nobody answers on (left by a crash) is removed.
+fn claim_socket(path: &Path) -> Result<()> {
+    if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        bail!("btd daemon is already running on {}", path.display());
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("cannot remove stale {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Where the last connected audio device's address is kept across restarts.
-fn last_device_file() -> PathBuf {
+/// `None` without a state or home directory: a shared place like `/tmp`
+/// would let other users pick the device that gets reconnected.
+fn last_device_file() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| "/tmp".into());
-    base.join("btd/last-audio-device")
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })?;
+    Some(base.join("btd/last-audio-device"))
 }
 
 /// Keep the last used audio device connected. Only that one device is
@@ -556,7 +580,7 @@ async fn pair(shared: Arc<Shared>, progress: Progress, device: Option<String>) -
 }
 
 #[derive(Service)]
-#[zlink(vendor = "theorycorner", product = "btd", version = "0.1")]
+#[zlink(vendor = "theorycorner", product = "btd", version = env!("CARGO_PKG_VERSION"))]
 struct BtdService(Btd);
 
 struct Btd(Arc<Shared>);
@@ -746,5 +770,22 @@ mod tests {
             () = clients => (),
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A live socket is left alone; a dead one (from a crash) is cleared.
+    #[test]
+    fn claim_socket_spares_a_running_daemon() {
+        let path = std::env::temp_dir().join(format!("btd-claim-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        claim_socket(&path).unwrap();
+
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let err = claim_socket(&path).unwrap_err();
+        assert!(err.to_string().contains("already running"), "{err}");
+        assert!(path.exists());
+
+        drop(listener);
+        claim_socket(&path).unwrap();
+        assert!(!path.exists());
     }
 }

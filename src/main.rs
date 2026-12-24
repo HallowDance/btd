@@ -40,8 +40,8 @@ enum Command {
     },
     /// Look for nearby devices and show them as they are found.
     Scan {
-        /// How long to scan.
-        #[arg(short, long, default_value_t = 15)]
+        /// How long to scan, 1 to 120 seconds.
+        #[arg(short, long, default_value_t = 15, value_parser = clap::value_parser!(u32).range(1..=120))]
         seconds: u32,
         /// Also show devices that don't broadcast a name.
         #[arg(short, long)]
@@ -162,7 +162,7 @@ async fn run(command: Command, out: &mut Output) -> Result<()> {
 }
 
 async fn client() -> Result<impl BtdProxy> {
-    let path = ipc::socket_path();
+    let path = ipc::socket_path()?;
     unix::connect(&path)
         .await
         .with_context(|| format!("cannot reach btd daemon at {}", path.display()))

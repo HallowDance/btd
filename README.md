@@ -60,6 +60,9 @@ Things btd deliberately doesn't do, and won't:
 - **No restoring the previous output.** The newest headset wins; when it
   disconnects, PipeWire picks the fallback.
 - **No network access.** No cloud name lookups, telemetry or update checks.
+- **No profile or codec control.** WirePlumber picks the card profile and
+  codec, and still offers HSP/HFP, so it may switch a headset to HFP when an
+  app opens the microphone.
 - **No OBEX file transfer, Bluetooth networking (PAN) or serial ports.**
 - **No replacing `bluetoothd`.** BlueZ does the Bluetooth work; btd is policy on
   top of it.
@@ -69,9 +72,6 @@ Things btd deliberately doesn't do, and won't:
 Things btd doesn't do yet:
 
 - No config file; the defaults are fixed for now.
-- No profile or codec control. WirePlumber picks the card profile and codec,
-  and still offers HSP/HFP, so it may switch a headset to HFP when an app
-  opens the microphone.
 - Only the first Bluetooth adapter is used.
 - No LE Audio (LC3, Auracast).
 - Only tested on Arch/Manjaro with PipeWire and WirePlumber.

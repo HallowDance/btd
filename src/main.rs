@@ -69,13 +69,22 @@ enum Command {
 struct Output(Option<Notifier>);
 
 impl Output {
-    async fn say(&mut self, message: &str) -> Result<()> {
+    /// Best effort: a failed notification falls back to stderr and never
+    /// stops the command (there may be no notification daemon at all).
+    async fn say(&mut self, message: &str) {
+        self.show(message, false).await;
+    }
+
+    async fn show(&mut self, message: &str, error: bool) {
         match &mut self.0 {
-            Some(n) => n.show(message, false).await,
-            None => {
-                println!("{message}");
-                Ok(())
+            Some(n) => {
+                if let Err(e) = n.show(message, error).await {
+                    eprintln!("btd: cannot show notification: {e:#}");
+                    eprintln!("{message}");
+                }
             }
+            None if error => eprintln!("{message}"),
+            None => println!("{message}"),
         }
     }
 
@@ -92,11 +101,13 @@ async fn main() -> Result<()> {
     if !cli.notify {
         return run(cli.command, &mut Output(None)).await;
     }
-    let mut out = Output(Some(Notifier::new().await?));
+    let notifier = Notifier::new()
+        .await
+        .inspect_err(|e| eprintln!("btd: cannot show notifications: {e:#}"))
+        .ok();
+    let mut out = Output(notifier);
     if let Err(e) = run(cli.command, &mut out).await {
-        if let Some(n) = &mut out.0 {
-            n.show(&format!("{e:#}"), true).await?;
-        }
+        out.show(&format!("{e:#}"), true).await;
         std::process::exit(1);
     }
     Ok(())
@@ -117,7 +128,7 @@ async fn run(command: Command, out: &mut Output) -> Result<()> {
             Ok(())
         }
         Command::Scan { seconds, all } => {
-            out.say(&format!("scanning for {seconds}s…")).await?;
+            out.say(&format!("scanning for {seconds}s…")).await;
             let mut client = client().await?;
             print_events(client.scan(seconds, all).await?, out).await
         }
@@ -127,14 +138,16 @@ async fn run(command: Command, out: &mut Output) -> Result<()> {
         }
         Command::Remove { device } => {
             let done = client().await?.remove(&device).await?.map_err(fail)?;
-            out.say(&format!("removed {}", done.name)).await
+            out.say(&format!("removed {}", done.name)).await;
+            Ok(())
         }
         Command::Connect { device } => {
             if out.0.is_some() {
-                out.say(&format!("connecting {device}…")).await?;
+                out.say(&format!("connecting {device}…")).await;
             }
             let done = client().await?.connect(&device).await?.map_err(fail)?;
-            out.say(&format!("connected {}", done.name)).await
+            out.say(&format!("connected {}", done.name)).await;
+            Ok(())
         }
         Command::Disconnect { device } => {
             let done = client()
@@ -142,7 +155,8 @@ async fn run(command: Command, out: &mut Output) -> Result<()> {
                 .disconnect(device.as_deref())
                 .await?
                 .map_err(fail)?;
-            out.say(&format!("disconnected {}", done.name)).await
+            out.say(&format!("disconnected {}", done.name)).await;
+            Ok(())
         }
     }
 }
@@ -187,7 +201,7 @@ async fn print_events(
             out.device(d).await;
         }
         if let Some(message) = &event.message {
-            out.say(message).await?;
+            out.say(message).await;
         }
     }
     Ok(())

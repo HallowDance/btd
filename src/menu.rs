@@ -19,7 +19,7 @@ const SCAN_SECONDS: u32 = 8;
 
 pub async fn run() -> Result<()> {
     let info = std::env::var("ROFI_INFO").unwrap_or_default();
-    let (action, address) = info.split_once(':').unwrap_or((&info, ""));
+    let (action, address) = parse_info(&info);
     match action {
         "toggle" => {
             let devices = client().await?.list().await?.map_err(fail)?.devices;
@@ -36,6 +36,12 @@ pub async fn run() -> Result<()> {
         }
         _ => main_menu(None).await,
     }
+}
+
+/// Split a row's `info` into action and address, e.g. `toggle:AA:BB:...`.
+/// The address keeps its colons; entries without one get an empty address.
+fn parse_info(info: &str) -> (&str, &str) {
+    info.split_once(':').unwrap_or((info, ""))
 }
 
 async fn main_menu(message: Option<&str>) -> Result<()> {
@@ -134,4 +140,33 @@ fn background(args: &[&str]) -> Result<()> {
         .spawn()
         .context("cannot start btd in the background")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_info;
+
+    #[test]
+    fn info_keeps_the_address_colons() {
+        assert_eq!(
+            parse_info("toggle:AA:BB:CC:DD:EE:01"),
+            ("toggle", "AA:BB:CC:DD:EE:01")
+        );
+        assert_eq!(
+            parse_info("remove:AA:BB:CC:DD:EE:01").1,
+            "AA:BB:CC:DD:EE:01"
+        );
+    }
+
+    #[test]
+    fn info_without_an_address() {
+        assert_eq!(parse_info("scan"), ("scan", ""));
+        assert_eq!(parse_info("pair-new"), ("pair-new", ""));
+    }
+
+    #[test]
+    fn empty_info_is_the_main_menu() {
+        // rofi's first run has no ROFI_INFO.
+        assert_eq!(parse_info(""), ("", ""));
+    }
 }

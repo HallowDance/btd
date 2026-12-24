@@ -105,18 +105,14 @@ pub async fn devices(conn: &Connection) -> Result<Vec<Device>> {
         let address: String = prop(props, "Address").unwrap_or_default();
         let uuids: Vec<String> = prop(props, "UUIDs").unwrap_or_default();
         let icon: String = prop(props, "Icon").unwrap_or_default();
-        // BlueZ fills Alias with the address when there is no Name.
-        let alias: Option<String> = prop(props, "Alias");
-        let named = prop::<String>(props, "Name").is_some()
-            || alias
-                .as_ref()
-                .is_some_and(|a| *a != address.replace(':', "-"));
+        let (named, name) = display_name(
+            prop::<String>(props, "Name").is_some(),
+            prop(props, "Alias"),
+            &address,
+        );
         out.push(Device {
             number: 0,
-            name: match alias {
-                Some(a) if named => a,
-                _ => "(no name)".into(),
-            },
+            name,
             named,
             address,
             paired: prop(props, "Paired").unwrap_or(false),
@@ -130,6 +126,20 @@ pub async fn devices(conn: &Connection) -> Result<Vec<Device>> {
         });
     }
     Ok(out)
+}
+
+/// Whether a device has a real name, and the name to show. BlueZ fills Alias
+/// with the dashed address when there is no Name.
+fn display_name(has_name: bool, alias: Option<String>, address: &str) -> (bool, String) {
+    let named = has_name
+        || alias
+            .as_ref()
+            .is_some_and(|a| *a != address.replace(':', "-"));
+    let name = match alias {
+        Some(a) if named => a,
+        _ => "(no name)".into(),
+    };
+    (named, name)
 }
 
 /// The first Bluetooth adapter.
@@ -206,4 +216,119 @@ pub async fn connect(conn: &Connection, path: &str) -> Result<()> {
 pub async fn disconnect(conn: &Connection, path: &str) -> Result<()> {
     device_proxy(conn, path).await?.disconnect().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(number: u32, address: &str, name: &str, connected: bool) -> Device {
+        Device {
+            number,
+            address: address.into(),
+            name: name.into(),
+            named: true,
+            paired: true,
+            trusted: true,
+            connected,
+            audio_connected: false,
+            audio: false,
+            icon: String::new(),
+            rssi: None,
+            path: String::new(),
+        }
+    }
+
+    fn list() -> Vec<Device> {
+        vec![
+            dev(1, "AA:BB:CC:DD:EE:01", "WH-1000XM4", false),
+            dev(2, "AA:BB:CC:DD:EE:02", "Sony Speaker", true),
+            dev(3, "AA:BB:CC:DD:EE:03", "MX Master", false),
+        ]
+    }
+
+    #[test]
+    fn find_by_address_ignores_case() {
+        assert_eq!(find(&list(), "aa:bb:cc:dd:ee:03").unwrap().number, 3);
+    }
+
+    #[test]
+    fn find_by_number() {
+        assert_eq!(find(&list(), "2").unwrap().name, "Sony Speaker");
+        let err = find(&list(), "9").unwrap_err().to_string();
+        assert!(err.contains("no device number 9"), "{err}");
+    }
+
+    #[test]
+    fn number_wins_over_name() {
+        // "1" is also a substring of "Buds 1", but numbers are tried first.
+        let mut devices = list();
+        devices[1].name = "Buds 1".into();
+        assert_eq!(find(&devices, "1").unwrap().number, 1);
+    }
+
+    #[test]
+    fn find_by_name_substring_ignores_case() {
+        assert_eq!(find(&list(), "master").unwrap().number, 3);
+        assert_eq!(find(&list(), "SONY").unwrap().number, 2);
+    }
+
+    #[test]
+    fn find_reports_no_match_and_ambiguity() {
+        let err = find(&list(), "airpods").unwrap_err().to_string();
+        assert!(err.contains("no device matches 'airpods'"), "{err}");
+        let err = find(&list(), "m").unwrap_err().to_string();
+        assert!(err.contains("several devices"), "{err}");
+        assert!(
+            err.contains("WH-1000XM4") && err.contains("MX Master"),
+            "{err}"
+        );
+        assert!(!err.contains("Sony"), "{err}");
+    }
+
+    #[test]
+    fn only_connected_needs_exactly_one() {
+        assert_eq!(only_connected(&list()).unwrap().number, 2);
+
+        let mut none = list();
+        none[1].connected = false;
+        let err = only_connected(&none).unwrap_err().to_string();
+        assert!(err.contains("no device is connected"), "{err}");
+
+        let mut two = list();
+        two[0].connected = true;
+        let err = only_connected(&two).unwrap_err().to_string();
+        assert!(err.contains("several devices are connected"), "{err}");
+    }
+
+    const ADDR: &str = "AA:BB:CC:DD:EE:01";
+
+    #[test]
+    fn alias_equal_to_dashed_address_is_no_name() {
+        let (named, name) = display_name(false, Some("AA-BB-CC-DD-EE-01".into()), ADDR);
+        assert!(!named);
+        assert_eq!(name, "(no name)");
+    }
+
+    #[test]
+    fn alias_is_the_name_when_it_differs_from_the_address() {
+        let (named, name) = display_name(false, Some("My Headset".into()), ADDR);
+        assert!(named);
+        assert_eq!(name, "My Headset");
+    }
+
+    #[test]
+    fn a_name_property_makes_the_device_named() {
+        // The device may really be called its address; Name says it is a name.
+        let (named, name) = display_name(true, Some("AA-BB-CC-DD-EE-01".into()), ADDR);
+        assert!(named);
+        assert_eq!(name, "AA-BB-CC-DD-EE-01");
+    }
+
+    #[test]
+    fn no_alias_is_no_name() {
+        assert_eq!(display_name(false, None, ADDR), (false, "(no name)".into()));
+        // Name without Alias shouldn't happen; there is still nothing to show.
+        assert_eq!(display_name(true, None, ADDR), (true, "(no name)".into()));
+    }
 }

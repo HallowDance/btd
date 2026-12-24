@@ -29,6 +29,11 @@ const BACKOFF_MIN: Duration = Duration::from_secs(15);
 /// Polling cap for devices that give no sign when they come back; most are
 /// picked up sooner through [`wake`] events.
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// After this long without reaching the device, it is most likely off or
+/// away; retry only every [`SLOW_RETRY`] so btd doesn't page it all day.
+/// A [`Wake`] event restarts the fast cycle.
+const SLOW_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
+const SLOW_RETRY: Duration = Duration::from_secs(60 * 60);
 /// Wait after a wake-up event before connecting, so a headset that is
 /// connecting itself can bring up audio without btd getting in the way.
 /// Device events this soon after an attempt are taken as caused by it.
@@ -326,15 +331,48 @@ fn held_contents(held: &HashSet<String>) -> String {
     addresses.iter().map(|a| format!("{a}\n")).collect()
 }
 
+/// Wait between reconnect attempts.
+struct Backoff {
+    delay: Duration,
+    /// First failed attempt since the device was last reachable.
+    failing_since: Option<Instant>,
+}
+
+impl Backoff {
+    fn new() -> Self {
+        Self {
+            delay: BACKOFF_MIN,
+            failing_since: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// How long to wait after an attempt at `now` that left the device
+    /// without audio.
+    fn failed(&mut self, now: Instant) -> Duration {
+        let since = *self.failing_since.get_or_insert(now);
+        if now.duration_since(since) >= SLOW_AFTER {
+            return SLOW_RETRY;
+        }
+        let delay = self.delay;
+        self.delay = (delay * 2).min(BACKOFF_MAX);
+        delay
+    }
+}
+
 /// Keep the last used audio device connected. Only that one device is
 /// reconnected, and only while no other audio device is connected, so
 /// headsets never fight over the default sink.
 ///
-/// Failed attempts back off from `BACKOFF_MIN` to `BACKOFF_MAX`; a [`Wake`]
-/// event resets the backoff and brings the next attempt forward.
+/// Failed attempts back off from `BACKOFF_MIN` to `BACKOFF_MAX`, and slow to
+/// `SLOW_RETRY` after `SLOW_AFTER`; a [`Wake`] event resets the backoff and
+/// brings the next attempt forward.
 async fn reconnect_loop(shared: Arc<Shared>, mut wakes: mpsc::Receiver<Wake>) {
     let mut next_try = Instant::now();
-    let mut delay = BACKOFF_MIN;
+    let mut backoff = Backoff::new();
     // Device events before this were most likely caused by our own attempt.
     let mut ignore_until = Instant::now();
     loop {
@@ -348,7 +386,7 @@ async fn reconnect_loop(shared: Arc<Shared>, mut wakes: mpsc::Receiver<Wake>) {
                         info!("last audio device is now {} ({})", d.name, d.address);
                         shared.set_last(Some(&d.address));
                     }
-                    delay = BACKOFF_MIN;
+                    backoff.reset();
                     next_try = Instant::now();
                 } else if let Some(d) = last
                     .as_ref()
@@ -358,21 +396,22 @@ async fn reconnect_loop(shared: Arc<Shared>, mut wakes: mpsc::Receiver<Wake>) {
                     target = Some(d.path.clone());
                     if Instant::now() >= next_try {
                         info!("reconnecting {} ({})", d.name, d.address);
-                        match tokio::time::timeout(
+                        let result = tokio::time::timeout(
                             CONNECT_TIMEOUT,
                             bluez::connect(&shared.bus, &d.path),
                         )
-                        .await
-                        {
+                        .await;
+                        let now = Instant::now();
+                        let retry = backoff.failed(now);
+                        match result {
                             Ok(Ok(())) => info!("reconnected {}", d.name),
                             Ok(Err(e)) => {
-                                info!("{} not reachable: {e:#}; retry in {delay:?}", d.name)
+                                info!("{} not reachable: {e:#}; retry in {retry:?}", d.name)
                             }
-                            Err(_) => info!("{} timed out; retry in {delay:?}", d.name),
+                            Err(_) => info!("{} timed out; retry in {retry:?}", d.name),
                         }
-                        ignore_until = Instant::now() + SETTLE;
-                        next_try = Instant::now() + delay;
-                        delay = (delay * 2).min(BACKOFF_MAX);
+                        ignore_until = now + SETTLE;
+                        next_try = now + retry;
                     }
                 }
             }
@@ -401,7 +440,7 @@ async fn reconnect_loop(shared: Arc<Shared>, mut wakes: mpsc::Receiver<Wake>) {
                     if target.is_some() && next_try > soon {
                         info!("{why}; reconnecting in {SETTLE:?}");
                         next_try = soon;
-                        delay = BACKOFF_MIN;
+                        backoff.reset();
                         break;
                     }
                 }
@@ -720,6 +759,35 @@ mod tests {
 
     const X: &str = "/org/bluez/hci0/dev_B8_20_8E_B8_F4_54";
     const Y: &str = "/org/bluez/hci0/dev_00_11_22_33_44_55";
+
+    #[test]
+    fn backoff_doubles_up_to_the_cap() {
+        let mut backoff = Backoff::new();
+        let now = Instant::now();
+        let waits: Vec<_> = (0..5).map(|_| backoff.failed(now).as_secs()).collect();
+        assert_eq!(waits, [15, 30, 60, 60, 60]);
+    }
+
+    #[test]
+    fn backoff_slows_down_after_hours_of_failures() {
+        let mut backoff = Backoff::new();
+        let start = Instant::now();
+        assert_eq!(backoff.failed(start), BACKOFF_MIN);
+        assert_eq!(backoff.failed(start + SLOW_AFTER / 2), BACKOFF_MIN * 2);
+        assert_eq!(backoff.failed(start + SLOW_AFTER), SLOW_RETRY);
+        assert_eq!(backoff.failed(start + SLOW_AFTER * 2), SLOW_RETRY);
+    }
+
+    #[test]
+    fn reset_restarts_the_fast_cycle() {
+        let mut backoff = Backoff::new();
+        let start = Instant::now();
+        backoff.failed(start);
+        backoff.failed(start + SLOW_AFTER);
+        backoff.reset();
+        assert_eq!(backoff.failed(start + SLOW_AFTER * 2), BACKOFF_MIN);
+        assert_eq!(backoff.failed(start + SLOW_AFTER * 3), SLOW_RETRY);
+    }
 
     #[test]
     fn window_accepts_only_the_device_being_paired() {

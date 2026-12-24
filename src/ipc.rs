@@ -63,6 +63,7 @@ pub trait BtdProxy {
         &mut self,
         seconds: u32,
         all: bool,
+        renumber: bool,
     ) -> zlink::Result<impl Stream<Item = zlink::Result<Result<Event, BtdError>>>>;
     #[zlink(more)]
     async fn pair(

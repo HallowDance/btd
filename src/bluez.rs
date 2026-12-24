@@ -153,20 +153,14 @@ pub async fn adapter(conn: &Connection) -> Result<Adapter1Proxy<'_>> {
     Ok(Adapter1Proxy::builder(conn).path(path).build().await?)
 }
 
-/// Find a device by exact address, its number, or case-insensitive name
-/// substring. `devices` must already be numbered.
+/// Find a device by exact address or case-insensitive name substring.
+/// Numbers are looked up by the daemon, which knows what they refer to.
 pub fn find(devices: &[Device], query: &str) -> Result<Device> {
     if let Some(d) = devices
         .iter()
         .find(|d| d.address.eq_ignore_ascii_case(query))
     {
         return Ok(d.clone());
-    }
-    if let Ok(n) = query.parse::<u32>() {
-        return match devices.iter().find(|d| d.number == n) {
-            Some(d) => Ok(d.clone()),
-            None => bail!("no device number {n}; see `btd list`"),
-        };
     }
     let q = query.to_lowercase();
     let hits: Vec<_> = devices
@@ -250,21 +244,6 @@ mod tests {
     #[test]
     fn find_by_address_ignores_case() {
         assert_eq!(find(&list(), "aa:bb:cc:dd:ee:03").unwrap().number, 3);
-    }
-
-    #[test]
-    fn find_by_number() {
-        assert_eq!(find(&list(), "2").unwrap().name, "Sony Speaker");
-        let err = find(&list(), "9").unwrap_err().to_string();
-        assert!(err.contains("no device number 9"), "{err}");
-    }
-
-    #[test]
-    fn number_wins_over_name() {
-        // "1" is also a substring of "Buds 1", but numbers are tried first.
-        let mut devices = list();
-        devices[1].name = "Buds 1".into();
-        assert_eq!(find(&devices, "1").unwrap().number, 1);
     }
 
     #[test]

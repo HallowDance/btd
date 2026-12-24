@@ -71,7 +71,8 @@ async fn main_menu(message: Option<&str>) -> Result<()> {
 
 async fn scan_menu() -> Result<()> {
     let mut client = client().await?;
-    let events = client.scan(SCAN_SECONDS, false).await?;
+    // Pairs by address, so it leaves the numbers of a `btd scan` alone.
+    let events = client.scan(SCAN_SECONDS, false, false).await?;
     pin_mut!(events);
     let mut found: Vec<Device> = Vec::new();
     while let Some(event) = events.next().await {

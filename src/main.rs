@@ -47,10 +47,11 @@ enum Command {
         #[arg(short, long)]
         all: bool,
     },
-    /// Pair, trust and connect a device. Without one, pairs the single new
-    /// headset that is in pairing mode.
+    /// Pair, trust and connect a device by number from `btd scan`, name or
+    /// address. Without one, pairs the single new headset that is in
+    /// pairing mode.
     Pair { device: Option<String> },
-    /// Unpair a device and forget it.
+    /// Unpair a device by number from `btd list`, name or address.
     Remove { device: String },
     /// Connect a device by number from `btd list`, name or address.
     Connect { device: String },
@@ -130,7 +131,7 @@ async fn run(command: Command, out: &mut Output) -> Result<()> {
         Command::Scan { seconds, all } => {
             out.say(&format!("scanning for {seconds}s…")).await;
             let mut client = client().await?;
-            print_events(client.scan(seconds, all).await?, out).await
+            print_events(client.scan(seconds, all, true).await?, out).await
         }
         Command::Pair { device } => {
             let mut client = client().await?;
@@ -183,9 +184,14 @@ fn print_device(d: &Device) {
         "seen"
     };
     let kind = if d.audio { "audio" } else { "" };
+    // 0: no number that applies here (see the daemon's `Numbers`).
+    let number = match d.number {
+        0 => "-".to_owned(),
+        n => n.to_string(),
+    };
     println!(
-        "{:>2}  {}  {:<10} {:<5}  {}",
-        d.number, d.address, state, kind, d.name
+        "{number:>2}  {}  {:<10} {:<5}  {}",
+        d.address, state, kind, d.name
     );
 }
 

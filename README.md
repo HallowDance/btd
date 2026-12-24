@@ -155,7 +155,7 @@ systemctl --user enable --now btd.service
 ## Usage
 
 ```sh
-btd list                 # numbered list of known devices and their state
+btd list                 # paired devices, numbered, then others seen recently
 btd connect 2            # by number from `btd list`
 btd connect rb-m600      # or by name substring or address
 btd disconnect           # the only connected device; errors if none or several
@@ -164,7 +164,7 @@ btd scan                 # show nearby devices live for 15 s (-s to change)
 btd scan --all           # also devices that don't broadcast a name
 btd pair                 # pair, trust and connect the one headset in pairing mode
 btd pair 9               # or a device from `btd scan`
-btd remove 3             # unpair and forget
+btd remove 3             # unpair and forget, by number from `btd list`
 journalctl --user -u btd -f
 ```
 
@@ -174,10 +174,14 @@ default pairing agent and accepts requests only from the device a running
 only picks headsets and headphones, so always-visible speakers and TV boxes
 nearby don't get in the way.
 
-A device keeps its number until the daemon restarts, and numbers are never
-reused. When BlueZ forgets a device (unpaired ones about 30 s after a scan
-stops seeing them), its number fails with "device 9 … is gone" instead of
-picking another device. The address works too: `btd pair AA:BB:CC:DD:EE:FF`.
+Paired devices and scanned ones are numbered separately. `btd list` numbers
+the paired devices for `connect`, `disconnect` and `remove`; a paired device
+keeps its number until it is unpaired, and a newly paired one gets the lowest
+free number, so they stay small however crowded the area. `btd scan` numbers
+the devices it finds from 1, for `btd pair`, and those numbers last until the
+next `btd scan`. When BlueZ forgets a scanned device (about 30 s after a scan
+stops seeing it), `btd pair <n>` fails with "device n … is gone" instead of
+pairing another one. The address works too: `btd pair AA:BB:CC:DD:EE:FF`.
 
 Like Android, `btd scan` and `btd list` hide devices that don't broadcast a
 name (mostly phones, watches and trackers with rotating addresses). `--all`

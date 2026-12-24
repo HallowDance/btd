@@ -8,12 +8,12 @@ built for an i3 desktop where audio devices matter most.
 
 ## Goals
 
-- **Persistent connections**: reconnect trusted devices on startup, on resume
-  and when the adapter powers on, retrying with backoff when a device refuses.
+- **Keep the headset connected**: reconnect the last used audio device on
+  startup, on resume and when the adapter powers on, retrying with backoff
+  when it refuses.
 - **Audio follows the newest headset**: when an audio device connects, it
   becomes the default PipeWire sink and all playing streams move to it.
-- **Audio first**: keep the A2DP profile active (AAC where available).
-- **No legacy**: no HSP, no OBEX/file transfer.
+- **Small scope**: no OBEX file transfer, networking or serial ports.
 
 ## Components
 
@@ -60,8 +60,10 @@ Things btd deliberately doesn't do, and won't:
 - **No restoring the previous output.** The newest headset wins; when it
   disconnects, PipeWire picks the fallback.
 - **No network access.** No cloud name lookups, telemetry or update checks.
-- **No legacy profiles.** No HSP, OBEX file transfer, Bluetooth networking (PAN)
-  or serial ports.
+- **No profile or codec control.** WirePlumber picks the card profile and
+  codec, and still offers HSP/HFP, so it may switch a headset to HFP when an
+  app opens the microphone.
+- **No OBEX file transfer, Bluetooth networking (PAN) or serial ports.**
 - **No replacing `bluetoothd`.** BlueZ does the Bluetooth work; btd is policy on
   top of it.
 
@@ -178,10 +180,8 @@ shows them as `(no name)`.
 
 The daemon remembers the last connected audio device in
 `~/.local/state/btd/last-audio-device` and reconnects it when it drops, with
-backoff from 15 s up to 10 min. It only does this while no other audio device
-is connected. Devices you `btd disconnect` are listed in
-`~/.local/state/btd/held` and stay disconnected across daemon restarts until
-you `btd connect` (or pair or remove) them.
+backoff from 15 s up to 1 min. It only does this while no other audio device
+is connected.
 
 ### rofi menu
 

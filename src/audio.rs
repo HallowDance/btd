@@ -114,7 +114,7 @@ fn on_bluetooth_sink(state: &State, id: u32, name: &str, serial: &str) {
         Some(&format!("{{ \"name\": \"{name}\" }}")),
     );
     // Same keys pipewire-pulse writes for `pactl move-sink-input`.
-    for (stream, _) in &state.streams {
+    for stream in state.streams.keys() {
         md.set_property(
             *stream,
             "target.node",

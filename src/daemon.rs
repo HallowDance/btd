@@ -66,20 +66,7 @@ impl Shared {
     async fn devices(&self) -> Result<Vec<Device>> {
         let mut all = bluez::devices(&self.bus).await?;
         let seen = self.seen.lock().unwrap().clone();
-        // Unnamed devices go last so the named ones get the low numbers.
-        let rank = |d: &Device| -> (bool, bool, usize, String) {
-            let pos = seen.iter().position(|a| a == &d.address);
-            (
-                !d.paired,
-                !d.named,
-                pos.unwrap_or(usize::MAX),
-                d.name.to_lowercase(),
-            )
-        };
-        all.sort_by_key(|d| rank(d));
-        for (i, d) in all.iter_mut().enumerate() {
-            d.number = i as u32 + 1;
-        }
+        number_devices(&mut all, &seen);
         Ok(all)
     }
 
@@ -238,6 +225,24 @@ pub async fn run() -> Result<()> {
         },
     }
     Ok(())
+}
+
+/// Sort and number `devices`: paired ones first, then unpaired ones in `seen`
+/// order. Unnamed devices go last within each group so the named ones get the
+/// low numbers; ties go by name.
+fn number_devices(devices: &mut [Device], seen: &[String]) {
+    devices.sort_by_cached_key(|d| {
+        let pos = seen.iter().position(|a| a == &d.address);
+        (
+            !d.paired,
+            !d.named,
+            pos.unwrap_or(usize::MAX),
+            d.name.to_lowercase(),
+        )
+    });
+    for (i, d) in devices.iter_mut().enumerate() {
+        d.number = i as u32 + 1;
+    }
 }
 
 /// Clear the way for binding `path`, unless a daemon is listening there.
@@ -770,6 +775,71 @@ mod tests {
             () = clients => (),
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn dev(address: &str, name: &str, paired: bool, named: bool) -> Device {
+        Device {
+            number: 0,
+            address: address.into(),
+            name: name.into(),
+            named,
+            paired,
+            trusted: false,
+            connected: false,
+            audio_connected: false,
+            audio: false,
+            icon: String::new(),
+            rssi: None,
+            path: String::new(),
+        }
+    }
+
+    fn order(devices: &[Device]) -> Vec<(u32, &str)> {
+        devices
+            .iter()
+            .map(|d| (d.number, d.address.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn numbering_puts_paired_first_by_name() {
+        let mut all = vec![
+            dev("U1", "Speaker", false, true),
+            dev("P2", "zeta", true, true),
+            dev("P1", "Alpha", true, true),
+        ];
+        number_devices(&mut all, &[]);
+        assert_eq!(order(&all), [(1, "P1"), (2, "P2"), (3, "U1")]);
+    }
+
+    #[test]
+    fn numbering_keeps_unpaired_in_seen_order() {
+        let mut all = vec![
+            dev("A", "Aardvark", false, true),
+            dev("B", "Bee", false, true),
+            dev("C", "Cat", false, true),
+            dev("P", "Paired", true, true),
+        ];
+        let seen = ["C".to_owned(), "A".to_owned()];
+        number_devices(&mut all, &seen);
+        // Not seen by this scan: after the seen ones.
+        assert_eq!(order(&all), [(1, "P"), (2, "C"), (3, "A"), (4, "B")]);
+    }
+
+    #[test]
+    fn numbering_puts_unnamed_last_in_each_group() {
+        let mut all = vec![
+            dev("U-anon", "(no name)", false, false),
+            dev("U-named", "Headset", false, true),
+            dev("P-anon", "(no name)", true, false),
+            dev("P-named", "Mouse", true, true),
+        ];
+        let seen = ["U-anon".to_owned(), "U-named".to_owned()];
+        number_devices(&mut all, &seen);
+        assert_eq!(
+            order(&all),
+            [(1, "P-named"), (2, "P-anon"), (3, "U-named"), (4, "U-anon")]
+        );
     }
 
     /// A live socket is left alone; a dead one (from a crash) is cleared.

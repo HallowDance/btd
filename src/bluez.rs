@@ -62,6 +62,9 @@ pub struct Device {
     pub icon: String,
     /// Signal strength; only present while a scan sees the device.
     pub rssi: Option<i16>,
+    /// Charge in percent, from `org.bluez.Battery1`. BlueZ only has it while
+    /// the device is connected, and not every device reports one.
+    pub battery: Option<u8>,
     pub path: String,
 }
 
@@ -122,6 +125,7 @@ pub async fn devices(conn: &Connection) -> Result<Vec<Device>> {
             audio: uuids.iter().any(|u| u == UUID_A2DP_SINK) || icon.starts_with("audio-"),
             icon,
             rssi: prop(props, "RSSI"),
+            battery: interface(&ifaces, "org.bluez.Battery1").and_then(|p| prop(p, "Percentage")),
             path: path.to_string(),
         });
     }
@@ -239,6 +243,7 @@ mod tests {
             audio: false,
             icon: String::new(),
             rssi: None,
+            battery: None,
             path: String::new(),
         }
     }

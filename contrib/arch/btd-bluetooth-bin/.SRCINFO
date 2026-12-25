@@ -1,0 +1,22 @@
+pkgbase = btd-bluetooth-bin
+	pkgdesc = Small Bluetooth manager for BlueZ and PipeWire: auto-reconnect, audio follows the newest headset (prebuilt binary)
+	pkgver = 0.2.2
+	pkgrel = 1
+	url = https://github.com/HallowDance/btd
+	arch = x86_64
+	license = GPL-3.0-or-later
+	depends = glibc
+	depends = libgcc
+	depends = bluez
+	depends = pipewire
+	depends = wireplumber
+	optdepends = rofi: btd menu
+	optdepends = notification-daemon: progress notifications for btd --notify
+	provides = btd-bluetooth
+	conflicts = btd
+	conflicts = btd-bluetooth
+	conflicts = btd-bluetooth-git
+	source = https://github.com/HallowDance/btd/releases/download/v0.2.2/btd-0.2.2-x86_64.tar.gz
+	sha256sums = cad829a81cf4425731772197b724e557b795c141015f74472560d49f637109e7
+
+pkgname = btd-bluetooth-bin

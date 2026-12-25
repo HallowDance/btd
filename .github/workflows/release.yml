@@ -12,6 +12,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container: archlinux:latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - name: Install build dependencies
         run: pacman -Syu --noconfirm --needed rust clang pkgconf libpipewire git
@@ -22,6 +25,7 @@ jobs:
         run: cargo build --locked --release
 
       - name: Package
+        id: package
         run: |
           version="${GITHUB_REF_NAME#v}"
           [ "$GITHUB_REF_TYPE" = tag ] || version="0.0.0-${GITHUB_SHA::7}"
@@ -31,6 +35,8 @@ jobs:
           tar -czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
           echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(cut -d' ' -f1 "$dir.tar.gz.sha256")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -47,3 +53,53 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --prerelease --generate-notes \
             "$ASSET" "$ASSET.sha256" \
             || gh release upload "$GITHUB_REF_NAME" --clobber "$ASSET" "$ASSET.sha256"
+
+  # Opens a PR that points btd-bluetooth-bin at the new release. Needs
+  # "Allow GitHub Actions to create and approve pull requests" in the repo's
+  # Actions settings. After merging, push the package directory to the AUR.
+  bump-aur-bin:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed git github-cli
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Bump PKGBUILD and .SRCINFO
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          cd contrib/arch/btd-bluetooth-bin
+          sed -i -e "s/^pkgver=.*/pkgver=$VERSION/" -e 's/^pkgrel=.*/pkgrel=1/' \
+              -e "s/^sha256sums=.*/sha256sums=('$SHA256')/" PKGBUILD
+          # makepkg refuses to run as root.
+          useradd -m builder
+          chown -R builder .
+          su builder -c 'makepkg --printsrcinfo > .SRCINFO'
+
+      - name: Open pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git diff --quiet && { echo "already at $VERSION"; exit 0; }
+          branch="aur/btd-bluetooth-bin-$VERSION"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git commit -am "Update btd-bluetooth-bin to $VERSION"
+          git push --force origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title "Update btd-bluetooth-bin to $VERSION" \
+            --body "Bumps \`pkgver\` and \`sha256sums\` for the v$VERSION release. After merging, push \`contrib/arch/btd-bluetooth-bin\` to the AUR." \
+            || gh pr view "$branch"

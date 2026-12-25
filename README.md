@@ -78,12 +78,11 @@ Things btd doesn't do yet:
 
 ## Install on Arch Linux
 
-btd is not on the AUR yet. The repository has two PKGBUILDs, so pacman
-still tracks and can cleanly remove everything it installs:
+btd is on the AUR as two packages:
 
-- `contrib/arch/btd-bluetooth-bin`: the prebuilt x86_64 binary from the
-  latest GitHub release. No Rust toolchain needed.
-- `contrib/arch/btd-bluetooth-git`: builds the latest commit from source.
+- `btd-bluetooth-bin`: the prebuilt x86_64 binary from the latest GitHub
+  release. No Rust toolchain needed.
+- `btd-bluetooth-git`: builds the latest commit from source.
 
 Both install `/usr/bin/btd`, so they conflict with the unrelated AUR package
 `btd` (a btrfs disk usage tool).
@@ -106,18 +105,24 @@ Both install `/usr/bin/btd`, so they conflict with the unrelated AUR package
    Also remove any `blueman-applet` line from your window manager's startup
    config.
 
-3. Build and install the package, either the prebuilt binary:
+3. Install the package with an AUR helper, either the prebuilt binary:
 
    ```sh
-   git clone https://github.com/HallowDance/btd.git
-   cd btd/contrib/arch/btd-bluetooth-bin
-   makepkg -si
+   yay -S btd-bluetooth-bin
    ```
 
    or from source (pulls in `cargo` and `clang` as build dependencies):
 
    ```sh
-   cd btd/contrib/arch/btd-bluetooth-git
+   yay -S btd-bluetooth-git
+   ```
+
+   Without an AUR helper, build it with `makepkg` from the PKGBUILDs in
+   `contrib/arch/`:
+
+   ```sh
+   git clone https://github.com/HallowDance/btd.git
+   cd btd/contrib/arch/btd-bluetooth-bin
    makepkg -si
    ```
 
@@ -136,7 +141,7 @@ Both install `/usr/bin/btd`, so they conflict with the unrelated AUR package
 
    The log should show `pairing agent registered` and `listening on ...`.
 
-To update, `git pull` and run `makepkg -si` again, then
+To update, run `yay -Syu` (or `git pull` and `makepkg -si` again), then
 `systemctl --user restart btd`.
 
 ### Without a package

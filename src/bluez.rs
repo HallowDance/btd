@@ -28,6 +28,8 @@ pub trait Adapter1 {
     fn start_discovery(&self) -> zbus::Result<()>;
     fn stop_discovery(&self) -> zbus::Result<()>;
     fn remove_device(&self, device: &ObjectPath<'_>) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn set_powered(&self, powered: bool) -> zbus::Result<()>;
 }
 
 #[proxy(
@@ -167,6 +169,16 @@ pub async fn powered(conn: &Connection) -> Result<bool> {
         .unwrap_or(false))
 }
 
+/// Whether BlueZ refused a call because the adapter is off.
+pub fn is_not_ready(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<zbus::Error>(),
+            Some(zbus::Error::MethodError(name, ..)) if name.as_str() == "org.bluez.Error.NotReady"
+        )
+    })
+}
+
 /// Find a device by exact address or case-insensitive name substring.
 /// Numbers are looked up by the daemon, which knows what they refer to.
 pub fn find(devices: &[Device], query: &str) -> Result<Device> {
@@ -293,6 +305,21 @@ mod tests {
         two[0].connected = true;
         let err = only_connected(&two).unwrap_err().to_string();
         assert!(err.contains("several devices are connected"), "{err}");
+    }
+
+    fn method_error(name: &str) -> anyhow::Error {
+        let call = zbus::Message::method_call("/org/bluez/hci0/dev_AA", "Connect")
+            .build(&())
+            .unwrap();
+        let name = zbus::names::OwnedErrorName::try_from(name.to_owned()).unwrap();
+        anyhow::Error::from(zbus::Error::MethodError(name, None, call)).context("connecting failed")
+    }
+
+    #[test]
+    fn not_ready_means_the_adapter_is_off() {
+        assert!(is_not_ready(&method_error("org.bluez.Error.NotReady")));
+        assert!(!is_not_ready(&method_error("org.bluez.Error.Failed")));
+        assert!(!is_not_ready(&anyhow::anyhow!("org.bluez.Error.NotReady")));
     }
 
     const ADDR: &str = "AA:BB:CC:DD:EE:01";

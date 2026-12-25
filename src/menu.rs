@@ -27,6 +27,8 @@ pub async fn run() -> Result<()> {
             background(&[if connected { "disconnect" } else { "connect" }, address])
         }
         "pair-new" => background(&["pair"]),
+        "power-on" => background(&["power", "on"]),
+        "power-off" => background(&["power", "off"]),
         "pair" => background(&["pair", address]),
         "scan" => scan_menu().await,
         "remove-menu" => remove_menu().await,
@@ -45,7 +47,13 @@ fn parse_info(info: &str) -> (&str, &str) {
 }
 
 async fn main_menu(message: Option<&str>) -> Result<()> {
-    let devices = client().await?.list().await?.map_err(fail)?.devices;
+    let mut client = client().await?;
+    if !client.power(None).await?.map_err(fail)?.powered {
+        header("bluetooth", Some(message.unwrap_or("Bluetooth is off")));
+        row("Turn Bluetooth on", "bluetooth-active", "power-on");
+        return Ok(());
+    }
+    let devices = client.list().await?.map_err(fail)?.devices;
     header("bluetooth", message);
     for d in devices.iter().filter(|d| d.paired) {
         let (mark, state) = if d.connected {
@@ -66,6 +74,7 @@ async fn main_menu(message: Option<&str>) -> Result<()> {
         "scan",
     );
     row("Remove…", "list-remove", "remove-menu");
+    row("Turn Bluetooth off", "bluetooth-disabled", "power-off");
     Ok(())
 }
 

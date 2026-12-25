@@ -20,7 +20,8 @@ use zlink::{Reply, Server, Service, interface, tokio::unix};
 use crate::{
     agent, audio,
     bluez::{self, Device},
-    ipc::{self, BtdError, Connected, DeviceList, Done, Event, Status},
+    ipc::{self, BtdError, Connected, DeviceList, Done, Event, Power, Status},
+    rfkill,
     wake::{self, Wake},
 };
 
@@ -45,6 +46,11 @@ const PAIR_SEARCH: Duration = Duration::from_secs(30);
 /// Wait after a BlueZ signal before reading the status again, so a burst of
 /// them (a device connecting, a scan) gives one read.
 const STATUS_SETTLE: Duration = Duration::from_millis(200);
+/// How long BlueZ gets to notice that rfkill unblocked the adapter.
+const UNBLOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What connect, pair and scan say while the adapter is off.
+const OFF: &str = "Bluetooth is off; run \"btd power on\"";
 
 pub struct Shared {
     bus: Connection,
@@ -102,6 +108,14 @@ impl Shared {
     async fn find(&self, query: &str, from: Listing) -> Result<Device> {
         let all = self.devices().await?;
         self.numbers.lock().unwrap().find(&all, query, from)
+    }
+
+    /// Fail with [`OFF`] unless the adapter is powered on.
+    async fn require_powered(&self) -> Result<()> {
+        if !bluez::powered(&self.bus).await? {
+            bail!(OFF);
+        }
+        Ok(())
     }
 
     async fn start_discovery(&self) -> Result<()> {
@@ -472,11 +486,20 @@ async fn reconnect_loop(shared: Arc<Shared>, mut wakes: mpsc::Receiver<Wake>) {
     let mut backoff = Backoff::new();
     // Device events before this were most likely caused by our own attempt.
     let mut ignore_until = Instant::now();
+    let mut was_off = false;
     loop {
         // Object path of the device to reconnect, if any.
         let mut target = None;
         match bluez::devices(&shared.bus).await {
             Ok(devices) => {
+                let off = !bluez::powered(&shared.bus).await.unwrap_or(true);
+                if off != was_off {
+                    info!(
+                        "Bluetooth is {}",
+                        if off { "off; not reconnecting" } else { "on" }
+                    );
+                    was_off = off;
+                }
                 let last = shared.last.lock().unwrap().clone();
                 if let Some(d) = devices.iter().find(|d| d.audio && d.audio_connected) {
                     if last.as_deref() != Some(&d.address) {
@@ -491,7 +514,11 @@ async fn reconnect_loop(shared: Arc<Shared>, mut wakes: mpsc::Receiver<Wake>) {
                     .and_then(|a| devices.iter().find(|d| &d.address == a && d.paired))
                 {
                     target = Some(d.path.clone());
-                    if Instant::now() >= next_try {
+                    if off {
+                        // Connecting can't work; powering on wakes the loop.
+                        backoff.reset();
+                        next_try = Instant::now() + TICK;
+                    } else if Instant::now() >= next_try {
                         info!("reconnecting {} ({})", d.name, d.address);
                         let result = tokio::time::timeout(
                             CONNECT_TIMEOUT,
@@ -665,6 +692,7 @@ async fn follow_status<F, Fut>(
 
 async fn connect(shared: Arc<Shared>, device: String) -> Result<Done> {
     let d = shared.find(&device, Listing::Paired).await?;
+    shared.require_powered().await?;
     shared.release(&d.address);
     info!("connecting {} on request", d.name);
     tokio::time::timeout(CONNECT_TIMEOUT, bluez::connect(&shared.bus, &d.path))
@@ -718,6 +746,7 @@ async fn scan(
     all: bool,
     renumber: bool,
 ) -> Result<String> {
+    shared.require_powered().await?;
     if renumber {
         shared.numbers.lock().unwrap().new_scan();
     }
@@ -802,6 +831,7 @@ async fn find_new_headset(shared: &Shared, progress: &Progress) -> Result<Device
 }
 
 async fn pair(shared: Arc<Shared>, progress: Progress, device: Option<String>) -> Result<String> {
+    shared.require_powered().await?;
     let d = match device {
         Some(q) => shared.find(&q, Listing::Scan).await?,
         None => find_new_headset(&shared, &progress).await?,
@@ -844,6 +874,64 @@ async fn pair(shared: Arc<Shared>, progress: Progress, device: Option<String>) -
     Ok(format!("{} paired and connected", d.name))
 }
 
+/// Set the adapter's power if `on` is given, and report it.
+async fn power(shared: Arc<Shared>, on: Option<bool>) -> Result<Power> {
+    let Some(on) = on else {
+        return Ok(Power {
+            powered: bluez::powered(&shared.bus).await?,
+        });
+    };
+    let adapter = bluez::adapter(&shared.bus).await?;
+    if on {
+        power_on(&adapter).await?;
+    } else {
+        info!("powering off on request");
+        adapter
+            .set_powered(false)
+            .await
+            .context("cannot power off")?;
+    }
+    Ok(Power { powered: on })
+}
+
+/// Lift a soft rfkill block if there is one, then power on. BlueZ replies
+/// once the adapter is up.
+async fn power_on(adapter: &bluez::Adapter1Proxy<'_>) -> Result<()> {
+    let block = rfkill::bluetooth();
+    if block.hard {
+        bail!("Bluetooth is blocked by a hardware switch or key");
+    }
+    if block.soft {
+        if let Err(e) = rfkill::unblock() {
+            info!("cannot unblock Bluetooth: {e}");
+            bail!("Bluetooth is blocked by rfkill; run \"rfkill unblock bluetooth\"");
+        }
+        info!("unblocked Bluetooth in rfkill");
+    }
+    info!("powering on on request");
+    // BlueZ may still see the adapter blocked right after unblocking.
+    let deadline = Instant::now() + UNBLOCK_TIMEOUT;
+    loop {
+        match adapter.set_powered(true).await {
+            Ok(()) => return Ok(()),
+            Err(_) if block.soft && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => return Err(e).context("cannot power on"),
+        }
+    }
+}
+
+/// Replace BlueZ's NotReady, which it gives while the adapter is off (it
+/// may go off after [`Shared::require_powered`]), with [`OFF`].
+fn explain_off(e: anyhow::Error) -> anyhow::Error {
+    if bluez::is_not_ready(&e) {
+        anyhow!(OFF)
+    } else {
+        e
+    }
+}
+
 #[derive(Service)]
 #[zlink(vendor = "theorycorner", product = "btd", version = env!("CARGO_PKG_VERSION"))]
 struct BtdService(Btd);
@@ -867,7 +955,8 @@ impl Btd {
         device: String,
     ) -> impl Stream<Item = Result<Reply<Done>, BtdError>> {
         let _ = more;
-        deferred(connect(self.0.clone(), device))
+        let shared = self.0.clone();
+        deferred(async move { connect(shared, device).await.map_err(explain_off) })
     }
 
     /// Without a device, disconnects the only connected one.
@@ -890,6 +979,18 @@ impl Btd {
     ) -> impl Stream<Item = Result<Reply<Done>, BtdError>> {
         let _ = more;
         deferred(remove(self.0.clone(), device))
+    }
+
+    /// The adapter's power; with `on`, turns it on or off first. Turning
+    /// it on lifts a soft rfkill block where the user may.
+    #[zlink(more)]
+    async fn power(
+        &mut self,
+        more: bool,
+        on: Option<bool>,
+    ) -> impl Stream<Item = Result<Reply<Power>, BtdError>> {
+        let _ = more;
+        deferred(power(self.0.clone(), on))
     }
 
     /// Whether the adapter is powered and which devices are connected. With
@@ -918,7 +1019,11 @@ impl Btd {
     ) -> impl Stream<Item = Result<Reply<Event>, BtdError>> {
         let _ = more;
         let shared = self.0.clone();
-        stream(move |p| scan(shared, p, seconds.clamp(1, 120), all, renumber))
+        stream(move |p| async move {
+            scan(shared, p, seconds.clamp(1, 120), all, renumber)
+                .await
+                .map_err(explain_off)
+        })
     }
 
     /// Pair, trust and connect a device. Without one, waits for exactly one
@@ -931,7 +1036,7 @@ impl Btd {
     ) -> impl Stream<Item = Result<Reply<Event>, BtdError>> {
         let _ = more;
         let shared = self.0.clone();
-        stream(move |p| pair(shared, p, device))
+        stream(move |p| async move { pair(shared, p, device).await.map_err(explain_off) })
     }
 }
 

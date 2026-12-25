@@ -23,7 +23,7 @@ One binary, three roles:
   the BlueZ pairing agent (Just Works pairing is accepted only while a pairing
   window opened by `btd pair` is active).
 - `btd <command>`: CLI with `list`, `scan`, `pair`, `connect`, `disconnect`,
-  `remove` and `status`. Pairing also trusts the device.
+  `remove`, `power` and `status`. Pairing also trusts the device.
 - `btd menu`: rofi script-mode picker, meant to be bound to a key.
 
 ## Stack
@@ -41,7 +41,7 @@ One binary, three roles:
 ## Status
 
 Prototype. Working: the daemon, `list`, `connect`, `disconnect`, `scan`,
-`pair`, `remove`, `status`, the pairing agent, auto-reconnect of the last used audio
+`pair`, `remove`, `power`, `status`, the pairing agent, auto-reconnect of the last used audio
 device, audio switching, and the rofi menu.
 
 ## Anti-features and limitations
@@ -165,6 +165,8 @@ btd scan --all           # also devices that don't broadcast a name
 btd pair                 # pair, trust and connect the one headset in pairing mode
 btd pair 9               # or a device from `btd scan`
 btd remove 3             # unpair and forget, by number from `btd list`
+btd power                # "on" or "off"
+btd power on             # also: off, toggle
 btd status               # one line for status bars, e.g. "RB-M600"
 btd status --json        # the same as JSON
 btd status --follow      # print again whenever it changes
@@ -190,11 +192,19 @@ Like Android, `btd scan` and `btd list` hide devices that don't broadcast a
 name (mostly phones, watches and trackers with rotating addresses). `--all`
 shows them as `(no name)`.
 
+`btd power on` lifts a soft rfkill block (airplane mode, `rfkill block`)
+first. That needs write access to `/dev/rfkill`, which systemd gives the
+logged-in user; without it btd says to run `rfkill unblock bluetooth`. A
+hardware switch has to be flipped by hand. While Bluetooth is off,
+`connect`, `pair` and `scan` say so instead of failing with BlueZ's
+`NotReady` error.
+
 The daemon remembers the last connected audio device in
 `~/.local/state/btd/last-audio-device` and reconnects it when it drops, with
 backoff from 15 s up to 1 min. After 2 hours without success it tries only
 once an hour, until the system resumes, the adapter powers on or the device
-shows up again. It only does this while no other audio device is connected.
+shows up again. It only does this while no other audio device is connected,
+and not while Bluetooth is off.
 
 ### Status bars
 
@@ -233,7 +243,9 @@ super + x
 ![btd rofi menu](docs/menu.png)
 
 Shows paired devices (● connected, ○ not); Enter toggles the connection.
-Also has "Pair new headset", "Scan and pair…" and "Remove…". Connecting and
+Also has "Pair new headset", "Scan and pair…", "Remove…" and "Turn
+Bluetooth off"; while Bluetooth is off, the menu is just "Turn Bluetooth
+on". Connecting and
 pairing run in the background and report through desktop notifications, so
 the menu closes right away.
 

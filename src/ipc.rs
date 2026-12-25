@@ -30,6 +30,11 @@ pub struct Done {
     pub name: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, introspect::Type)]
+pub struct Power {
+    pub powered: bool,
+}
+
 /// One step of a streaming call (`Scan`, `Pair`). A device that was found
 /// comes with `device`; progress and the final summary only have `message`.
 #[derive(Debug, Serialize, Deserialize, introspect::Type)]
@@ -90,6 +95,7 @@ pub trait BtdProxy {
     async fn connect(&mut self, device: &str) -> zlink::Result<Result<Done, BtdError>>;
     async fn disconnect(&mut self, device: Option<&str>) -> zlink::Result<Result<Done, BtdError>>;
     async fn remove(&mut self, device: &str) -> zlink::Result<Result<Done, BtdError>>;
+    async fn power(&mut self, on: Option<bool>) -> zlink::Result<Result<Power, BtdError>>;
     #[zlink(more)]
     async fn scan(
         &mut self,

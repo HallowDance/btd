@@ -5,10 +5,11 @@ mod daemon;
 mod ipc;
 mod menu;
 mod notify;
+mod rfkill;
 mod wake;
 
 use anyhow::{Context, Result, anyhow};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use futures_util::{Stream, StreamExt, pin_mut};
 use tracing_subscriber::{EnvFilter, prelude::*};
@@ -62,6 +63,12 @@ enum Command {
     /// Disconnect a device by number, name or address; defaults to the only
     /// connected device.
     Disconnect { device: Option<String> },
+    /// Turn Bluetooth on or off; without an argument, print whether it is
+    /// on. Turning it on also lifts a soft rfkill block where allowed.
+    Power {
+        #[arg(value_enum)]
+        state: Option<PowerState>,
+    },
     /// One line for status bars: the connected devices, nothing if none,
     /// `off` if the adapter is off.
     Status {
@@ -84,6 +91,13 @@ enum Command {
     /// Print the man page (used when packaging).
     #[command(hide = true)]
     Man,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PowerState {
+    On,
+    Off,
+    Toggle,
 }
 
 /// Where command output goes: the terminal, or one notification bubble.
@@ -176,6 +190,22 @@ async fn run(command: Command, out: &mut Output) -> Result<()> {
             }
             let done = client().await?.connect(&device).await?.map_err(fail)?;
             out.say(&format!("connected {}", done.name)).await;
+            Ok(())
+        }
+        Command::Power { state } => {
+            let mut client = client().await?;
+            let on = match state {
+                None => None,
+                Some(PowerState::On) => Some(true),
+                Some(PowerState::Off) => Some(false),
+                Some(PowerState::Toggle) => Some(!client.power(None).await?.map_err(fail)?.powered),
+            };
+            let powered = client.power(on).await?.map_err(fail)?.powered;
+            let state = if powered { "on" } else { "off" };
+            match on {
+                None => out.say(state).await,
+                Some(_) => out.say(&format!("Bluetooth {state}")).await,
+            }
             Ok(())
         }
         Command::Status {

@@ -22,8 +22,8 @@ One binary, three roles:
 - `btd daemon`: systemd user service. Handles reconnects, audio switching and
   the BlueZ pairing agent (Just Works pairing is accepted only while a pairing
   window opened by `btd pair` is active).
-- `btd <command>`: CLI with `list`, `scan`, `pair`, `connect`, `disconnect`
-  and `remove`. Pairing also trusts the device.
+- `btd <command>`: CLI with `list`, `scan`, `pair`, `connect`, `disconnect`,
+  `remove` and `status`. Pairing also trusts the device.
 - `btd menu`: rofi script-mode picker, meant to be bound to a key.
 
 ## Stack
@@ -41,7 +41,7 @@ One binary, three roles:
 ## Status
 
 Prototype. Working: the daemon, `list`, `connect`, `disconnect`, `scan`,
-`pair`, `remove`, the pairing agent, auto-reconnect of the last used audio
+`pair`, `remove`, `status`, the pairing agent, auto-reconnect of the last used audio
 device, audio switching, and the rofi menu.
 
 ## Anti-features and limitations
@@ -165,6 +165,9 @@ btd scan --all           # also devices that don't broadcast a name
 btd pair                 # pair, trust and connect the one headset in pairing mode
 btd pair 9               # or a device from `btd scan`
 btd remove 3             # unpair and forget, by number from `btd list`
+btd status               # one line for status bars, e.g. "RB-M600"
+btd status --json        # the same as JSON
+btd status --follow      # print again whenever it changes
 journalctl --user -u btd -f
 ```
 
@@ -192,6 +195,31 @@ The daemon remembers the last connected audio device in
 backoff from 15 s up to 1 min. After 2 hours without success it tries only
 once an hour, until the system resumes, the adapter powers on or the device
 shows up again. It only does this while no other audio device is connected.
+
+### Status bars
+
+`btd status` prints the connected devices' names on one line, nothing when
+none is connected and `off` when the adapter is powered off. With `--json`:
+
+```json
+{"powered":true,"connected":[{"name":"RB-M600","address":"AA:BB:CC:DD:EE:FF","audio":true}]}
+```
+
+`audio` is true once audio is connected, not just the Bluetooth link.
+
+`--follow` keeps running and prints a new line (or JSON object) whenever
+that changes. The daemon reports changes as BlueZ signals them, so the bar
+doesn't poll; while following, nothing connected prints an empty line, and
+when the daemon restarts `btd status` reconnects to it. For i3blocks:
+
+```ini
+[bluetooth]
+command=btd status --follow
+interval=persist
+```
+
+Without `--follow`, use e.g. `interval=10` instead. For polybar, use
+`exec = btd status --follow` with `tail = true` in a `custom/script` module.
 
 ### rofi menu
 

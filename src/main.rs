@@ -15,8 +15,11 @@ use tracing_subscriber::{EnvFilter, prelude::*};
 use zlink::tokio::unix;
 
 use bluez::Device;
-use ipc::{BtdError, BtdProxy, Event};
+use ipc::{BtdError, BtdProxy, Event, Status};
 use notify::Notifier;
+
+/// How often `btd status --follow` tries to reach the daemon again.
+const FOLLOW_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Parser)]
 #[command(version, about = "Bluetooth manager for BlueZ + PipeWire")]
@@ -59,6 +62,16 @@ enum Command {
     /// Disconnect a device by number, name or address; defaults to the only
     /// connected device.
     Disconnect { device: Option<String> },
+    /// One line for status bars: the connected devices, nothing if none,
+    /// `off` if the adapter is off.
+    Status {
+        /// Print JSON instead.
+        #[arg(short, long)]
+        json: bool,
+        /// Keep running and print again whenever the status changes.
+        #[arg(short, long)]
+        follow: bool,
+    },
     /// rofi script mode: rofi -show btd -modi "btd:btd menu" -show-icons
     Menu {
         /// The entry rofi passes back; btd uses $ROFI_INFO instead.
@@ -165,6 +178,33 @@ async fn run(command: Command, out: &mut Output) -> Result<()> {
             out.say(&format!("connected {}", done.name)).await;
             Ok(())
         }
+        Command::Status {
+            json,
+            follow: false,
+        } => {
+            let mut client = client().await?;
+            print_status(client.status(false).await?, json, false).await
+        }
+        // A status bar starts it once, so it outlives daemon restarts.
+        Command::Status { json, follow: true } => {
+            let mut last_error = String::new();
+            loop {
+                let result = async {
+                    let mut client = client().await?;
+                    print_status(client.status(true).await?, json, true).await
+                }
+                .await;
+                let error = match result {
+                    Ok(()) => "the daemon went away".to_owned(),
+                    Err(e) => format!("{e:#}"),
+                };
+                if error != last_error {
+                    eprintln!("btd: {error}; retrying every {}s", FOLLOW_RETRY.as_secs());
+                    last_error = error;
+                }
+                tokio::time::sleep(FOLLOW_RETRY).await;
+            }
+        }
         Command::Disconnect { device } => {
             let done = client()
                 .await?
@@ -223,6 +263,29 @@ async fn print_events(
         }
         if let Some(message) = &event.message {
             out.say(message).await;
+        }
+    }
+    Ok(())
+}
+
+/// Print each status as it comes; with `follow` the daemon sends a new one
+/// whenever it changes. Always to stdout, also with `--notify`: a status
+/// bar reads it. Nothing connected prints nothing, except while following,
+/// where an empty line clears what the bar shows.
+async fn print_status(
+    statuses: impl Stream<Item = zlink::Result<Result<Status, BtdError>>>,
+    json: bool,
+    follow: bool,
+) -> Result<()> {
+    pin_mut!(statuses);
+    while let Some(status) = statuses.next().await {
+        let status = status?.map_err(fail)?;
+        let line = match json {
+            true => serde_json::to_string(&status)?,
+            false => status.line(),
+        };
+        if follow || !line.is_empty() {
+            println!("{line}");
         }
     }
     Ok(())

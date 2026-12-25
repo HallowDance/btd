@@ -27,12 +27,16 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed diffutils
+
       - uses: actions/checkout@v4
 
       - name: .SRCINFO matches PKGBUILD
         run: |
-          # makepkg refuses to run as root.
+          # makepkg refuses to run as root and wants a writable directory.
           useradd -m builder
+          chown -R builder contrib/arch
           for dir in contrib/arch/*/; do
             su builder -c "cd '$dir' && makepkg --printsrcinfo" | diff -u "$dir/.SRCINFO" - \
               || { echo "::error::$dir.SRCINFO is stale; run makepkg --printsrcinfo > .SRCINFO"; exit 1; }

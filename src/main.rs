@@ -8,7 +8,8 @@ mod notify;
 mod wake;
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
 use futures_util::{Stream, StreamExt, pin_mut};
 use tracing_subscriber::{EnvFilter, prelude::*};
 use zlink::tokio::unix;
@@ -64,6 +65,12 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         _selection: Vec<String>,
     },
+    /// Print a shell completion script (used when packaging).
+    #[command(hide = true)]
+    Completions { shell: Shell },
+    /// Print the man page (used when packaging).
+    #[command(hide = true)]
+    Man,
 }
 
 /// Where command output goes: the terminal, or one notification bubble.
@@ -121,6 +128,14 @@ async fn run(command: Command, out: &mut Output) -> Result<()> {
             daemon::run().await
         }
         Command::Menu { .. } => menu::run().await,
+        Command::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "btd", &mut std::io::stdout());
+            Ok(())
+        }
+        Command::Man => {
+            clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
+            Ok(())
+        }
         Command::List { all } => {
             let list = client().await?.list().await?.map_err(fail)?;
             for d in list.devices.iter().filter(|d| all || d.named || d.paired) {

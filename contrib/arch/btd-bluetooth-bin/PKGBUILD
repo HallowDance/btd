@@ -20,6 +20,10 @@ package() {
   cd "$_pkgname-$pkgver-x86_64"
   install -Dm755 btd -t "$pkgdir/usr/bin"
   install -Dm644 btd.service -t "$pkgdir/usr/lib/systemd/user"
+  install -Dm644 btd.bash -T "$pkgdir/usr/share/bash-completion/completions/btd"
+  install -Dm644 _btd -T "$pkgdir/usr/share/zsh/site-functions/_btd"
+  install -Dm644 btd.fish -T "$pkgdir/usr/share/fish/vendor_completions.d/btd.fish"
+  install -Dm644 btd.1 -T "$pkgdir/usr/share/man/man1/btd.1"
   install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
 }

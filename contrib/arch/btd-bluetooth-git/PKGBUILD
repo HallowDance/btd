@@ -36,6 +36,10 @@ build() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release
+  for shell in bash zsh fish; do
+    target/release/btd completions $shell > "completions.$shell"
+  done
+  target/release/btd man > btd.1
 }
 
 check() {
@@ -48,6 +52,10 @@ package() {
   cd "$_pkgname"
   install -Dm755 target/release/btd -t "$pkgdir/usr/bin"
   install -Dm644 contrib/btd.service -t "$pkgdir/usr/lib/systemd/user"
+  install -Dm644 completions.bash -T "$pkgdir/usr/share/bash-completion/completions/btd"
+  install -Dm644 completions.zsh -T "$pkgdir/usr/share/zsh/site-functions/_btd"
+  install -Dm644 completions.fish -T "$pkgdir/usr/share/fish/vendor_completions.d/btd.fish"
+  install -Dm644 btd.1 -T "$pkgdir/usr/share/man/man1/btd.1"
   install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
 }

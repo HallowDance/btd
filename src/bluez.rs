@@ -153,6 +153,16 @@ pub async fn adapter(conn: &Connection) -> Result<Adapter1Proxy<'_>> {
     Ok(Adapter1Proxy::builder(conn).path(path).build().await?)
 }
 
+/// Whether the first Bluetooth adapter is powered on; false without one.
+pub async fn powered(conn: &Connection) -> Result<bool> {
+    Ok(managed_objects(conn)
+        .await?
+        .values()
+        .find_map(|ifaces| interface(ifaces, "org.bluez.Adapter1"))
+        .and_then(|props| prop(props, "Powered"))
+        .unwrap_or(false))
+}
+
 /// Find a device by exact address or case-insensitive name substring.
 /// Numbers are looked up by the daemon, which knows what they refer to.
 pub fn find(devices: &[Device], query: &str) -> Result<Device> {

@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::Stream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{info, warn};
 use zbus::{Connection, ObjectPath};
@@ -20,7 +20,7 @@ use zlink::{Reply, Server, Service, interface, tokio::unix};
 use crate::{
     agent, audio,
     bluez::{self, Device},
-    ipc::{self, BtdError, DeviceList, Done, Event},
+    ipc::{self, BtdError, Connected, DeviceList, Done, Event, Status},
     wake::{self, Wake},
 };
 
@@ -42,6 +42,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `btd pair` without a device waits for a new headset to show up.
 const PAIR_SEARCH: Duration = Duration::from_secs(30);
+/// Wait after a BlueZ signal before reading the status again, so a burst of
+/// them (a device connecting, a scan) gives one read.
+const STATUS_SETTLE: Duration = Duration::from_millis(200);
 
 pub struct Shared {
     bus: Connection,
@@ -57,6 +60,8 @@ pub struct Shared {
     /// Devices `btd pair` is pairing right now; the agent accepts pairing
     /// requests only from these.
     pair_windows: PairWindows,
+    /// Marked on every BlueZ signal, for `btd status --follow`.
+    changes: watch::Sender<()>,
 }
 
 impl Shared {
@@ -70,6 +75,26 @@ impl Shared {
         let mut all = bluez::devices(&self.bus).await?;
         self.numbers.lock().unwrap().assign(&mut all);
         Ok(all)
+    }
+
+    /// The adapter's power and the connected devices, for `btd status`.
+    async fn status(&self) -> Result<Status> {
+        let powered = bluez::powered(&self.bus).await?;
+        let connected = if powered {
+            self.devices()
+                .await?
+                .into_iter()
+                .filter(|d| d.connected)
+                .map(|d| Connected {
+                    name: d.name,
+                    address: d.address,
+                    audio: d.audio_connected,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Status { powered, connected })
     }
 
     /// Find a device by address, name, or number from `btd list` or
@@ -201,6 +226,7 @@ pub async fn run() -> Result<()> {
         numbers: Mutex::default(),
         discovery_users: tokio::sync::Mutex::new(0),
         pair_windows: PairWindows::default(),
+        changes: watch::Sender::new(()),
     });
 
     // Without the agent pairing can't work, so its end is the daemon's end
@@ -226,8 +252,9 @@ pub async fn run() -> Result<()> {
     let (wake_tx, wakes) = mpsc::channel(64);
     tokio::spawn({
         let bus = shared.bus.clone();
+        let changes = shared.changes.clone();
         async move {
-            if let Err(e) = wake::watch(bus, wake_tx).await {
+            if let Err(e) = wake::watch(bus, wake_tx, changes).await {
                 warn!("not watching for Bluetooth events: {e:#}");
             }
         }
@@ -579,6 +606,63 @@ where
     ReceiverStream::new(rx)
 }
 
+type StatusTx = mpsc::Sender<Result<Reply<Status>, BtdError>>;
+
+/// Reply with the status; with `follow`, again whenever it changes.
+fn status(shared: Arc<Shared>, follow: bool) -> ReceiverStream<Result<Reply<Status>, BtdError>> {
+    let (tx, rx) = mpsc::channel(4);
+    let changes = shared.changes.subscribe();
+    let read = move || {
+        let shared = shared.clone();
+        async move { shared.status().await }
+    };
+    tokio::spawn(async move {
+        if follow {
+            follow_status(read, changes, tx, STATUS_SETTLE).await;
+        } else {
+            let reply = read().await.map(|s| Reply::new(Some(s)));
+            let _ = tx.send(reply.map_err(BtdError::from)).await;
+        }
+    });
+    ReceiverStream::new(rx)
+}
+
+/// Send the status from `read`, then read it again after each signal on
+/// `changes` and send it if it differs, until the client goes away. A
+/// failed read (bluetoothd not running) is skipped rather than ending the
+/// stream, so a status bar picks up again once BlueZ is back.
+async fn follow_status<F, Fut>(
+    read: F,
+    mut changes: watch::Receiver<()>,
+    tx: StatusTx,
+    settle: Duration,
+) where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Status>>,
+{
+    let mut last = None;
+    loop {
+        // Before reading, so a change during the read means another one.
+        changes.mark_unchanged();
+        match read().await {
+            Ok(status) if last.as_ref() != Some(&status) => {
+                let reply = Reply::new(Some(status.clone())).set_continues(Some(true));
+                if tx.send(Ok(reply)).await.is_err() {
+                    return;
+                }
+                last = Some(status);
+            }
+            Ok(_) => {}
+            Err(e) => warn!("cannot read the status: {e:#}"),
+        }
+        tokio::select! {
+            r = changes.changed() => if r.is_err() { return },
+            () = tx.closed() => return,
+        }
+        tokio::time::sleep(settle).await;
+    }
+}
+
 async fn connect(shared: Arc<Shared>, device: String) -> Result<Done> {
     let d = shared.find(&device, Listing::Paired).await?;
     shared.release(&d.address);
@@ -808,6 +892,18 @@ impl Btd {
         deferred(remove(self.0.clone(), device))
     }
 
+    /// Whether the adapter is powered and which devices are connected. With
+    /// `follow`, another reply comes whenever that changes, until the
+    /// client hangs up.
+    #[zlink(more)]
+    async fn status(
+        &mut self,
+        more: bool,
+        follow: bool,
+    ) -> impl Stream<Item = Result<Reply<Status>, BtdError>> {
+        status(self.0.clone(), follow && more)
+    }
+
     /// Discover devices for `seconds`, streaming each one as it is found.
     /// Devices without a name are left out unless `all` is set. With
     /// `renumber`, unpaired devices are numbered from 1 again; otherwise
@@ -983,6 +1079,72 @@ mod tests {
             () = clients => (),
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn powered(connected: &[&str]) -> Status {
+        Status {
+            powered: true,
+            connected: connected
+                .iter()
+                .map(|name| Connected {
+                    name: (*name).into(),
+                    address: String::new(),
+                    audio: true,
+                })
+                .collect(),
+        }
+    }
+
+    /// Only changes reach the client, and a failed read doesn't end the
+    /// stream.
+    #[tokio::test]
+    async fn follow_sends_the_status_when_it_changes() {
+        let reads = Arc::new(Mutex::new(vec![
+            Ok(powered(&[])),
+            Ok(powered(&[])),
+            Err(anyhow!("bluetoothd is gone")),
+            Ok(powered(&["RB-M600"])),
+            Ok(Status {
+                powered: false,
+                connected: vec![],
+            }),
+        ]));
+        let (read_tx, mut read_rx) = mpsc::unbounded_channel();
+        let read = move || {
+            let next = reads.lock().unwrap().remove(0);
+            let _ = read_tx.send(());
+            async move { next }
+        };
+        let changes = watch::Sender::new(());
+        let (tx, mut rx) = mpsc::channel(4);
+        let task = tokio::spawn(follow_status(read, changes.subscribe(), tx, Duration::ZERO));
+        let mut next = async || {
+            let reply = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("no status sent")
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.continues(), Some(true));
+            reply.into_parameters().unwrap()
+        };
+
+        assert_eq!(next().await, powered(&[]));
+        // The same status again, then a failed read: nothing is sent.
+        read_rx.recv().await;
+        for _ in 0..2 {
+            changes.send_replace(());
+            read_rx.recv().await;
+        }
+        changes.send_replace(());
+        assert_eq!(next().await, powered(&["RB-M600"]));
+        changes.send_replace(());
+        assert_eq!(next().await.line(), "off");
+
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("follow kept running after the client left")
+            .unwrap();
     }
 
     fn dev(address: &str, name: &str, paired: bool, named: bool) -> Device {

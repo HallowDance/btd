@@ -1,11 +1,11 @@
 //! D-Bus signals that make a reconnect worth trying right away instead of
-//! waiting out the backoff.
+//! waiting out the backoff, and that may change what `btd status` shows.
 
 use std::{collections::HashMap, time::Instant};
 
 use anyhow::Result;
 use futures_util::{StreamExt, stream::select_all};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch as watch_channel};
 use zbus::{
     Connection, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant, message::Type,
     names::OwnedInterfaceName,
@@ -23,8 +23,13 @@ pub enum Wake {
     },
 }
 
-/// Forward wake-up events to `tx` until the bus connection goes away.
-pub async fn watch(bus: Connection, tx: mpsc::Sender<Wake>) -> Result<()> {
+/// Forward wake-up events to `tx` until the bus connection goes away, and
+/// mark `changed` on every signal: any of them may change the status.
+pub async fn watch(
+    bus: Connection,
+    tx: mpsc::Sender<Wake>,
+    changed: watch_channel::Sender<()>,
+) -> Result<()> {
     let rules = [
         (
             "org.bluez",
@@ -35,6 +40,12 @@ pub async fn watch(bus: Connection, tx: mpsc::Sender<Wake>) -> Result<()> {
             "org.bluez",
             "org.freedesktop.DBus.ObjectManager",
             "InterfacesAdded",
+        ),
+        // Only for the status: an audio transport or a device went away.
+        (
+            "org.bluez",
+            "org.freedesktop.DBus.ObjectManager",
+            "InterfacesRemoved",
         ),
         (
             "org.freedesktop.login1",
@@ -54,6 +65,7 @@ pub async fn watch(bus: Connection, tx: mpsc::Sender<Wake>) -> Result<()> {
     }
     let mut messages = select_all(streams);
     while let Some(msg) = messages.next().await {
+        changed.send_replace(());
         if let Some(wake) = msg.ok().and_then(|m| classify(&m))
             && tx.send(wake).await.is_err()
         {

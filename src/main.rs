@@ -245,9 +245,21 @@ fn print_device(d: &Device) {
         n => n.to_string(),
     };
     println!(
-        "{number:>2}  {}  {:<10} {:<5}  {}",
-        d.address, state, kind, d.name
+        "{number:>2}  {}  {:<10} {:<5}  {:>4}  {}",
+        d.address,
+        state,
+        kind,
+        battery_column(d),
+        d.name
     );
+}
+
+/// The battery level for connected devices, e.g. `85%`; empty when unknown.
+fn battery_column(d: &Device) -> String {
+    match d.battery {
+        Some(p) if d.connected => format!("{p}%"),
+        _ => String::new(),
+    }
 }
 
 /// Show a streaming reply: devices as list lines, everything else as text.
@@ -301,5 +313,40 @@ fn init_logging() {
         registry.with(journald).init();
     } else {
         registry.with(tracing_subscriber::fmt::layer()).init();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(connected: bool, battery: Option<u8>) -> Device {
+        Device {
+            number: 1,
+            address: "AA:BB:CC:DD:EE:01".into(),
+            name: "RB-M600".into(),
+            named: true,
+            paired: true,
+            trusted: true,
+            connected,
+            audio_connected: connected,
+            audio: true,
+            icon: String::new(),
+            rssi: None,
+            battery,
+            path: String::new(),
+        }
+    }
+
+    #[test]
+    fn list_shows_the_battery_of_connected_devices() {
+        assert_eq!(battery_column(&device(true, Some(85))), "85%");
+        assert_eq!(battery_column(&device(true, Some(100))), "100%");
+    }
+
+    #[test]
+    fn list_leaves_the_battery_empty_when_unknown() {
+        assert_eq!(battery_column(&device(true, None)), "");
+        assert_eq!(battery_column(&device(false, Some(85))), "");
     }
 }

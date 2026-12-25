@@ -49,9 +49,9 @@ async fn main_menu(message: Option<&str>) -> Result<()> {
     header("bluetooth", message);
     for d in devices.iter().filter(|d| d.paired) {
         let (mark, state) = if d.connected {
-            ("●", "  connected")
+            ("●", connected_state(d.battery))
         } else {
-            ("○", "")
+            ("○", String::new())
         };
         row(
             &format!("{mark} {}{state}", d.name),
@@ -67,6 +67,14 @@ async fn main_menu(message: Option<&str>) -> Result<()> {
     );
     row("Remove…", "list-remove", "remove-menu");
     Ok(())
+}
+
+/// What follows a connected device's name in the menu.
+fn connected_state(battery: Option<u8>) -> String {
+    match battery {
+        Some(p) => format!("  connected · {p}%"),
+        None => "  connected".to_owned(),
+    }
 }
 
 async fn scan_menu() -> Result<()> {
@@ -145,7 +153,13 @@ fn background(args: &[&str]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_info;
+    use super::{connected_state, parse_info};
+
+    #[test]
+    fn connected_row_shows_the_battery() {
+        assert_eq!(connected_state(Some(85)), "  connected · 85%");
+        assert_eq!(connected_state(None), "  connected");
+    }
 
     #[test]
     fn info_keeps_the_address_colons() {

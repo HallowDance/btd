@@ -1160,6 +1160,7 @@ mod tests {
             audio: false,
             icon: String::new(),
             rssi: None,
+            battery: None,
             path: String::new(),
         }
     }

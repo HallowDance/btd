@@ -41,6 +41,8 @@ const SLOW_RETRY: Duration = Duration::from_secs(60 * 60);
 const SETTLE: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long BlueZ gets to look up a newly paired device's profiles.
+const SERVICES_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `btd pair` without a device waits for a new headset to show up.
 const PAIR_SEARCH: Duration = Duration::from_secs(30);
 /// Wait after a BlueZ signal before reading the status again, so a burst of
@@ -71,8 +73,9 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// Whether a running `btd pair` is pairing the device at `path`.
-    pub fn pair_window_open(&self, path: &str) -> bool {
+    /// What a running `btd pair` is pairing the device at `path` for, if it
+    /// is pairing it.
+    pub fn pair_window(&self, path: &str) -> Option<PairFor> {
         self.pair_windows.open(path, Instant::now())
     }
 
@@ -168,33 +171,50 @@ impl Shared {
     }
 }
 
+/// Why `btd pair` is pairing a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PairFor {
+    /// The user named the device.
+    Chosen,
+    /// `btd pair` without a device picked it as a headset by the class it
+    /// claims, so it gets no more than a headset needs.
+    Headset,
+}
+
 /// Pairing windows of the `btd pair` calls currently running, each for one
 /// device, so overlapping calls don't close each other's window.
 #[derive(Default)]
 struct PairWindows {
     next: Mutex<u64>,
-    open: Mutex<Vec<(u64, String, Instant)>>,
+    open: Mutex<Vec<(u64, String, Instant, PairFor)>>,
 }
 
 impl PairWindows {
     /// Accept pairing from the device at `path` until `until` or until the
     /// returned guard is dropped, whichever comes first.
-    fn open_for(&self, path: &str, until: Instant) -> PairWindow<'_> {
+    fn open_for(&self, path: &str, until: Instant, purpose: PairFor) -> PairWindow<'_> {
         let id = {
             let mut next = self.next.lock().unwrap();
             *next += 1;
             *next
         };
-        self.open.lock().unwrap().push((id, path.to_owned(), until));
+        self.open
+            .lock()
+            .unwrap()
+            .push((id, path.to_owned(), until, purpose));
         PairWindow { windows: self, id }
     }
 
-    fn open(&self, path: &str, now: Instant) -> bool {
+    /// The purpose of the open windows for `path`, [`PairFor::Headset`] if
+    /// any of them is for that.
+    fn open(&self, path: &str, now: Instant) -> Option<PairFor> {
         self.open
             .lock()
             .unwrap()
             .iter()
-            .any(|(_, p, until)| p == path && now < *until)
+            .filter(|(_, p, until, _)| p == path && now < *until)
+            .map(|(.., purpose)| *purpose)
+            .max()
     }
 }
 
@@ -210,7 +230,7 @@ impl Drop for PairWindow<'_> {
             .open
             .lock()
             .unwrap()
-            .retain(|(id, _, _)| *id != self.id);
+            .retain(|(id, ..)| *id != self.id);
     }
 }
 
@@ -726,11 +746,7 @@ async fn disconnect(shared: Arc<Shared>, device: Option<String>) -> Result<Done>
 async fn remove(shared: Arc<Shared>, device: String) -> Result<Done> {
     let d = shared.find(&device, Listing::Paired).await?;
     info!("removing {} on request", d.name);
-    let path = ObjectPath::try_from(d.path.as_str())?;
-    bluez::adapter(&shared.bus)
-        .await?
-        .remove_device(&path)
-        .await?;
+    remove_device(&shared, &d.path).await?;
     shared.release(&d.address);
     if shared.last.lock().unwrap().as_deref() == Some(&d.address) {
         shared.set_last(None);
@@ -832,31 +848,34 @@ async fn find_new_headset(shared: &Shared, progress: &Progress) -> Result<Device
 
 async fn pair(shared: Arc<Shared>, progress: Progress, device: Option<String>) -> Result<String> {
     shared.require_powered().await?;
-    let d = match device {
-        Some(q) => shared.find(&q, Listing::Scan).await?,
-        None => find_new_headset(&shared, &progress).await?,
+    let (d, purpose) = match device {
+        Some(q) => (shared.find(&q, Listing::Scan).await?, PairFor::Chosen),
+        None => (
+            find_new_headset(&shared, &progress).await?,
+            PairFor::Headset,
+        ),
     };
     let proxy = bluez::device_proxy(&shared.bus, &d.path).await?;
 
-    if d.paired {
+    let uuids = if d.paired {
         progress
             .status(format!("{} is already paired", d.name))
             .await;
+        proxy.uuids().await.unwrap_or_default()
     } else {
         progress
             .status(format!("pairing {} ({})…", d.name, d.address))
             .await;
-        let window = shared
-            .pair_windows
-            .open_for(&d.path, Instant::now() + PAIR_TIMEOUT);
-        let result = tokio::time::timeout(PAIR_TIMEOUT, proxy.pair()).await;
-        drop(window);
-        match result {
-            Ok(r) => r.with_context(|| format!("pairing {} failed", d.name))?,
-            Err(_) => bail!("pairing {} timed out", d.name),
+        let result = pair_and_check(&shared, &progress, &proxy, &d, purpose).await;
+        if let (Err(e), PairFor::Headset) = (&result, purpose) {
+            // Whatever got as far as pairing must not stay paired.
+            warn!("removing {}: {e:#}", d.address);
+            if let Err(r) = remove_device(&shared, &d.path).await {
+                bail!("{e:#}; removing it failed too: {r:#}");
+            }
         }
-        progress.status("paired").await;
-    }
+        result?
+    };
 
     proxy
         .set_trusted(true)
@@ -871,7 +890,63 @@ async fn pair(shared: Arc<Shared>, progress: Progress, device: Option<String>) -
             .map_err(|_| anyhow!("connecting {} timed out", d.name))?
             .with_context(|| format!("connecting {} failed", d.name))?;
     }
+    if uuids.iter().any(|u| bluez::is_hid(u)) {
+        return Ok(format!(
+            "{} paired and connected; it can act as a keyboard or mouse (HID)",
+            d.name
+        ));
+    }
     Ok(format!("{} paired and connected", d.name))
+}
+
+/// Pair `d` and return the profiles it offers. A device picked as a headset
+/// must offer audio and no input profiles.
+async fn pair_and_check(
+    shared: &Shared,
+    progress: &Progress,
+    proxy: &bluez::Device1Proxy<'_>,
+    d: &Device,
+    purpose: PairFor,
+) -> Result<Vec<String>> {
+    let window = shared
+        .pair_windows
+        .open_for(&d.path, Instant::now() + PAIR_TIMEOUT, purpose);
+    let result = tokio::time::timeout(PAIR_TIMEOUT, proxy.pair()).await;
+    drop(window);
+    match result {
+        Ok(r) => r.with_context(|| format!("pairing {} failed", d.name))?,
+        Err(_) => bail!("pairing {} timed out", d.name),
+    }
+    progress.status("paired").await;
+    let uuids = resolved_uuids(proxy).await;
+    if purpose == PairFor::Headset {
+        bluez::headset_ok(&uuids).with_context(|| {
+            format!(
+                "{} ({}) is not a headset, so it was not kept",
+                d.name, d.address
+            )
+        })?;
+    }
+    Ok(uuids)
+}
+
+/// The device's profiles once BlueZ has looked them up after pairing, or
+/// what it knows after [`SERVICES_TIMEOUT`].
+async fn resolved_uuids(proxy: &bluez::Device1Proxy<'_>) -> Vec<String> {
+    let deadline = Instant::now() + SERVICES_TIMEOUT;
+    while !proxy.services_resolved().await.unwrap_or(false) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    proxy.uuids().await.unwrap_or_default()
+}
+
+async fn remove_device(shared: &Shared, path: &str) -> Result<()> {
+    let path = ObjectPath::try_from(path)?;
+    bluez::adapter(&shared.bus)
+        .await?
+        .remove_device(&path)
+        .await?;
+    Ok(())
 }
 
 /// Set the adapter's power if `on` is given, and report it.
@@ -1082,36 +1157,47 @@ mod tests {
     fn window_accepts_only_the_device_being_paired() {
         let windows = PairWindows::default();
         let now = Instant::now();
-        assert!(!windows.open(X, now));
-        let window = windows.open_for(X, now + PAIR_TIMEOUT);
-        assert!(windows.open(X, now));
-        assert!(!windows.open(Y, now));
+        assert_eq!(windows.open(X, now), None);
+        let window = windows.open_for(X, now + PAIR_TIMEOUT, PairFor::Chosen);
+        assert_eq!(windows.open(X, now), Some(PairFor::Chosen));
+        assert_eq!(windows.open(Y, now), None);
         drop(window);
-        assert!(!windows.open(X, now));
+        assert_eq!(windows.open(X, now), None);
     }
 
     #[test]
     fn window_closes_at_its_deadline() {
         let windows = PairWindows::default();
         let now = Instant::now();
-        let _window = windows.open_for(X, now + PAIR_TIMEOUT);
-        assert!(!windows.open(X, now + PAIR_TIMEOUT));
+        let _window = windows.open_for(X, now + PAIR_TIMEOUT, PairFor::Chosen);
+        assert_eq!(windows.open(X, now + PAIR_TIMEOUT), None);
     }
 
     #[test]
     fn overlapping_windows_are_independent() {
         let windows = PairWindows::default();
         let now = Instant::now();
-        let x = windows.open_for(X, now + PAIR_TIMEOUT);
-        let y = windows.open_for(Y, now + PAIR_TIMEOUT);
-        let x_again = windows.open_for(X, now + PAIR_TIMEOUT);
+        let x = windows.open_for(X, now + PAIR_TIMEOUT, PairFor::Chosen);
+        let y = windows.open_for(Y, now + PAIR_TIMEOUT, PairFor::Chosen);
+        let x_again = windows.open_for(X, now + PAIR_TIMEOUT, PairFor::Chosen);
         drop(y);
-        assert!(windows.open(X, now));
-        assert!(!windows.open(Y, now));
+        assert!(windows.open(X, now).is_some());
+        assert!(windows.open(Y, now).is_none());
         drop(x);
-        assert!(windows.open(X, now));
+        assert!(windows.open(X, now).is_some());
         drop(x_again);
-        assert!(!windows.open(X, now));
+        assert!(windows.open(X, now).is_none());
+    }
+
+    #[test]
+    fn headset_window_wins_over_a_chosen_one() {
+        let windows = PairWindows::default();
+        let now = Instant::now();
+        let _chosen = windows.open_for(X, now + PAIR_TIMEOUT, PairFor::Chosen);
+        let headset = windows.open_for(X, now + PAIR_TIMEOUT, PairFor::Headset);
+        assert_eq!(windows.open(X, now), Some(PairFor::Headset));
+        drop(headset);
+        assert_eq!(windows.open(X, now), Some(PairFor::Chosen));
     }
 
     #[derive(Service)]

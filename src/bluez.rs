@@ -11,6 +11,12 @@ use zbus::{
 
 /// A2DP sink: the remote device can play our audio.
 const UUID_A2DP_SINK: &str = "0000110b-0000-1000-8000-00805f9b34fb";
+/// Hands-Free and Headset Profile, the headset's side of each.
+const UUID_HFP: &str = "0000111e-0000-1000-8000-00805f9b34fb";
+const UUID_HSP: &str = "00001108-0000-1000-8000-00805f9b34fb";
+/// Classic HID and HID over GATT (LE): keyboards, mice, game pads.
+const UUID_HID: &str = "00001124-0000-1000-8000-00805f9b34fb";
+const UUID_HOGP: &str = "00001812-0000-1000-8000-00805f9b34fb";
 
 const MEDIA_TRANSPORT: &str = "org.bluez.MediaTransport1";
 
@@ -19,6 +25,10 @@ pub trait Device1 {
     fn connect(&self) -> zbus::Result<()>;
     fn disconnect(&self) -> zbus::Result<()>;
     fn pair(&self) -> zbus::Result<()>;
+    #[zbus(property, name = "UUIDs")]
+    fn uuids(&self) -> zbus::Result<Vec<String>>;
+    #[zbus(property)]
+    fn services_resolved(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_trusted(&self, trusted: bool) -> zbus::Result<()>;
 }
@@ -134,6 +144,30 @@ pub async fn devices(conn: &Connection) -> Result<Vec<Device>> {
     Ok(out)
 }
 
+/// Whether `uuid` is an input profile: whoever offers it can type into the
+/// session once trusted.
+pub fn is_hid(uuid: &str) -> bool {
+    uuid.eq_ignore_ascii_case(UUID_HID) || uuid.eq_ignore_ascii_case(UUID_HOGP)
+}
+
+/// Check that a device picked as a headset offers what a headset offers. The
+/// icon it was picked by comes from a class the device claims itself, so a
+/// keyboard can pose as a headset; trusted, it could then type into the
+/// session.
+pub fn headset_ok(uuids: &[String]) -> Result<()> {
+    if uuids.iter().any(|u| is_hid(u)) {
+        bail!("it also offers keyboard/mouse input (HID), which a headset doesn't");
+    }
+    let audio = [UUID_A2DP_SINK, UUID_HFP, UUID_HSP];
+    if !uuids
+        .iter()
+        .any(|u| audio.iter().any(|a| u.eq_ignore_ascii_case(a)))
+    {
+        bail!("it offers no headset audio profile (A2DP, HFP or HSP)");
+    }
+    Ok(())
+}
+
 /// Whether a device has a real name, and the name to show. BlueZ fills Alias
 /// with the dashed address when there is no Name.
 fn display_name(has_name: bool, alias: Option<String>, address: &str) -> (bool, String) {
@@ -241,6 +275,40 @@ pub async fn disconnect(conn: &Connection, path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn uuids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|u| u.to_string()).collect()
+    }
+
+    #[test]
+    fn audio_only_headset_passes() {
+        assert!(headset_ok(&uuids(&[UUID_A2DP_SINK, UUID_HFP])).is_ok());
+        assert!(headset_ok(&uuids(&[UUID_HSP])).is_ok());
+        assert!(headset_ok(&uuids(&[&UUID_A2DP_SINK.to_uppercase()])).is_ok());
+    }
+
+    #[test]
+    fn headset_with_hid_fails() {
+        assert!(headset_ok(&uuids(&[UUID_A2DP_SINK, UUID_HFP, UUID_HID])).is_err());
+        assert!(headset_ok(&uuids(&[UUID_A2DP_SINK, UUID_HOGP])).is_err());
+    }
+
+    #[test]
+    fn hid_only_fails() {
+        assert!(headset_ok(&uuids(&[UUID_HID])).is_err());
+        assert!(headset_ok(&uuids(&[UUID_HOGP])).is_err());
+    }
+
+    #[test]
+    fn no_audio_profile_fails() {
+        assert!(headset_ok(&[]).is_err());
+        // Audio source (a phone) and AVRCP only.
+        let e = headset_ok(&uuids(&[
+            "0000110a-0000-1000-8000-00805f9b34fb",
+            "0000110e-0000-1000-8000-00805f9b34fb",
+        ]));
+        assert!(e.is_err());
+    }
 
     fn dev(number: u32, address: &str, name: &str, connected: bool) -> Device {
         Device {

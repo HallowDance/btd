@@ -8,7 +8,10 @@ use futures_util::StreamExt;
 use tracing::{info, warn};
 use zbus::{Connection, ObjectPath, OwnedObjectPath, fdo::DBusProxy, interface};
 
-use crate::{bluez::AgentManager1Proxy, daemon::Shared};
+use crate::{
+    bluez::{self, AgentManager1Proxy},
+    daemon::{PairFor, Shared},
+};
 
 const PATH: &str = "/com/theorycorner/btd/agent";
 
@@ -22,9 +25,14 @@ struct Agent(Arc<Shared>);
 
 impl Agent {
     fn allow(&self, device: &OwnedObjectPath, what: &str) -> Result<(), AgentError> {
-        if self.0.pair_window_open(device.as_str()) {
+        self.window(device, what).map(|_| ())
+    }
+
+    /// What the device is being paired for, if `btd pair` is pairing it.
+    fn window(&self, device: &OwnedObjectPath, what: &str) -> Result<PairFor, AgentError> {
+        if let Some(purpose) = self.0.pair_window(device.as_str()) {
             info!("agent: accepting {what} for {device}");
-            Ok(())
+            Ok(purpose)
         } else {
             warn!("agent: rejecting {what} for {device}: not being paired by `btd pair`");
             Err(AgentError::Rejected(
@@ -75,6 +83,12 @@ impl Agent {
     }
 
     fn authorize_service(&self, device: OwnedObjectPath, uuid: String) -> Result<(), AgentError> {
+        if self.0.pair_window(device.as_str()) == Some(PairFor::Headset) && bluez::is_hid(&uuid) {
+            warn!("agent: rejecting input service {uuid} for {device}: it was picked as a headset");
+            return Err(AgentError::Rejected(
+                "a device paired as a headset gets no input profile".into(),
+            ));
+        }
         self.allow(&device, &format!("service {uuid}"))
     }
 

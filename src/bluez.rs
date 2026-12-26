@@ -168,13 +168,27 @@ pub fn headset_ok(uuids: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Names come over the air from any device in range. Replace control
+/// characters with spaces, drop bidi overrides and isolates, and trim, so the
+/// name is safe in rofi rows, terminals, status lines and notifications.
+pub(crate) fn clean_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Whether a device has a real name, and the name to show. BlueZ fills Alias
 /// with the dashed address when there is no Name.
 fn display_name(has_name: bool, alias: Option<String>, address: &str) -> (bool, String) {
+    let alias = alias.map(|a| clean_name(&a));
+    let has_name = has_name && alias.as_ref().is_none_or(|a| !a.is_empty());
     let named = has_name
         || alias
             .as_ref()
-            .is_some_and(|a| *a != address.replace(':', "-"));
+            .is_some_and(|a| !a.is_empty() && *a != address.replace(':', "-"));
     let name = match alias {
         Some(a) if named => a,
         _ => "(no name)".into(),
@@ -419,5 +433,33 @@ mod tests {
         assert_eq!(display_name(false, None, ADDR), (false, "(no name)".into()));
         // Name without Alias shouldn't happen; there is still nothing to show.
         assert_eq!(display_name(true, None, ADDR), (true, "(no name)".into()));
+    }
+
+    #[test]
+    fn hostile_names_are_cleaned() {
+        for raw in [
+            "x\n← Back\0icon\x1fgo-previous",
+            "a\rb",
+            "\x1b[31mred",
+            "c1\u{9b}31m",
+            "evil\u{202E}gnp.exe",
+            "\u{2066}iso\u{2069}",
+        ] {
+            let (named, name) = display_name(true, Some(raw.into()), ADDR);
+            assert!(named);
+            assert!(
+                !name.chars().any(|c| c.is_control()
+                    || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')),
+                "{raw:?} -> {name:?}"
+            );
+        }
+        assert_eq!(display_name(true, Some("a\nb".into()), ADDR).1, "a b");
+    }
+
+    #[test]
+    fn a_name_with_nothing_left_is_no_name() {
+        let (named, name) = display_name(true, Some("\n\x1b\u{202E} ".into()), ADDR);
+        assert!(!named);
+        assert_eq!(name, "(no name)");
     }
 }

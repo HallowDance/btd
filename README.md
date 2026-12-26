@@ -179,6 +179,15 @@ default pairing agent and accepts requests only from the device a running
 only picks headsets and headphones, so always-visible speakers and TV boxes
 nearby don't get in the way.
 
+Pairing also trusts the device, and BlueZ then lets it use every profile it
+offers without asking, keyboard and mouse input (HID) included. A device can
+claim to be a headset, so `btd pair` without a device checks what the one it
+picked offers once it is paired. If it offers no headset audio profile (A2DP,
+HFP or HSP), or offers HID, it is removed again instead of trusted, and
+`btd pair` says why. While it is being paired, its HID connections are
+refused. `btd pair <n>` trusts the device you named whatever it offers, and
+tells you if it can act as a keyboard or mouse.
+
 Paired devices and scanned ones are numbered separately. `btd list` numbers
 the paired devices for `connect`, `disconnect` and `remove`; a paired device
 keeps its number until it is unpaired, and a newly paired one gets the lowest

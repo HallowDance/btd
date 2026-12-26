@@ -135,7 +135,11 @@ fn header(prompt: &str, message: Option<&str>) {
 }
 
 fn row(text: &str, icon: &str, info: &str) {
-    println!("{text}\0icon\x1f{icon}\x1finfo\x1f{info}");
+    println!("{}", row_line(text, icon, info));
+}
+
+fn row_line(text: &str, icon: &str, info: &str) -> String {
+    format!("{text}\0icon\x1f{icon}\x1finfo\x1f{info}")
 }
 
 fn icon(d: &Device) -> &str {
@@ -162,7 +166,16 @@ fn background(args: &[&str]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{connected_state, parse_info};
+    use super::{connected_state, parse_info, row_line};
+
+    #[test]
+    fn a_hostile_name_makes_one_row_with_one_option_block() {
+        let name = crate::bluez::clean_name("x\n← Back\0icon\x1fgo-previous\x1finfo\x1fremove:AA");
+        let line = row_line(&name, "bluetooth", "pair:BB");
+        assert!(!line.contains('\n'));
+        assert_eq!(line.matches('\0').count(), 1);
+        assert_eq!(line.matches('\x1f').count(), 3);
+    }
 
     #[test]
     fn connected_row_shows_the_battery() {

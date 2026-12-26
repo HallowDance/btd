@@ -41,6 +41,7 @@ impl Notifier {
     }
 
     pub async fn show(&mut self, body: &str, error: bool) -> Result<()> {
+        let body = escape_markup(body);
         let mut hints = HashMap::new();
         // Urgency: 1 normal, 2 critical.
         hints.insert("urgency", Variant::from(if error { 2u8 } else { 1u8 }));
@@ -51,12 +52,29 @@ impl Notifier {
                 self.id,
                 "bluetooth",
                 "Bluetooth",
-                body,
+                &body,
                 &[],
                 hints,
                 5000,
             )
             .await?;
         Ok(())
+    }
+}
+
+/// Servers may read the body as markup.
+fn escape_markup(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_markup;
+
+    #[test]
+    fn markup_is_escaped() {
+        assert_eq!(escape_markup("<b>a&b</b>"), "&lt;b&gt;a&amp;b&lt;/b&gt;");
     }
 }
